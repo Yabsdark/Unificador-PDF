@@ -1,0 +1,49 @@
+# --- Python ---
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyd
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+.env/
+
+# --- IDE / OS ---
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# --- Logs ---
+*.log
+
+# --- Build / packaging (PyInstaller) ---
+/build/
+/dist/
+*.spec.user
+
+# PyInstaller work dirs used in this repo
+_pyi_work/
+_pyi_work_*/
+
+# If PyInstaller creates these
+*.manifest
+*.toc
+
+# --- Project-specific outputs ---
+# Example merged output PDF
+pdf_unido.pdf
+
+# Temporary Office files (Excel/Word)
+~$*
+
+# --- Cache folders you might see ---
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.cache/
