@@ -3,19 +3,38 @@ Unificador de PDFs — interfaz Flet (Material Design 3, animaciones fluidas).
 """
 from __future__ import annotations
 
+import asyncio
+import base64
+import binascii
+import getpass
+import hmac
+import json
 import os
 import queue
 import re
 import hashlib
+import platform
 import subprocess
 import sys
 import tempfile
 import threading
+import time
+import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
 import flet as ft
+
+try:
+    import win32crypt  # type: ignore
+except Exception:
+    win32crypt = None
+
+try:
+    import winreg
+except Exception:
+    winreg = None
 
 # ---------------------------------------------------------------------------
 # Path bootstrap
@@ -54,6 +73,353 @@ GROUP_COLORS = ["#1976D2","#C62828","#2E7D32","#F57F17","#6A1B9A",
 
 def _group_color(g: int) -> str:
     return GROUP_COLORS[(g - 1) % len(GROUP_COLORS)]
+
+
+# ---------------------------------------------------------------------------
+# Trial access protection
+# ---------------------------------------------------------------------------
+
+TRIAL_STATE_MAGIC = b"UPTRIAL1"
+TRIAL_CONFIG_FILE = "trial_config.json"
+TRIAL_REGISTRY_PATH = r"Software\UnificadorPDF\Trial"
+TRIAL_REGISTRY_VALUE = "state_b64"
+DEFAULT_TRIAL_CONFIG = {
+    "password": "Produccion2026!",
+    "duration_minutes": 30,
+    "max_attempts": 3,
+    "pbkdf2_iterations": 240000,
+    "password_salt_hex": "819cca333ec1808bf66108aff8bc8fd8",
+}
+
+
+def _runtime_root_dir() -> Path:
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parents[2]
+
+
+def _load_trial_config() -> dict:
+    cfg_path = _runtime_root_dir() / TRIAL_CONFIG_FILE
+    config = dict(DEFAULT_TRIAL_CONFIG)
+
+    if not cfg_path.exists():
+        return config
+
+    try:
+        loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            config.update(loaded)
+    except (OSError, json.JSONDecodeError):
+        return config
+
+    try:
+        config["duration_minutes"] = max(1, int(config.get("duration_minutes", 30)))
+    except (TypeError, ValueError):
+        config["duration_minutes"] = 30
+    try:
+        config["max_attempts"] = max(1, int(config.get("max_attempts", 3)))
+    except (TypeError, ValueError):
+        config["max_attempts"] = 3
+    try:
+        config["pbkdf2_iterations"] = max(100000, int(config.get("pbkdf2_iterations", 240000)))
+    except (TypeError, ValueError):
+        config["pbkdf2_iterations"] = 240000
+
+    config["password"] = str(config.get("password") or DEFAULT_TRIAL_CONFIG["password"])
+    config["password_salt_hex"] = str(config.get("password_salt_hex") or DEFAULT_TRIAL_CONFIG["password_salt_hex"])
+    return config
+
+
+class TrialAccessGuard:
+    def __init__(self):
+        config = _load_trial_config()
+        self._trial_duration_seconds = int(config["duration_minutes"]) * 60
+        self._max_login_attempts = int(config["max_attempts"])
+        self._pbkdf2_iterations = int(config["pbkdf2_iterations"])
+        self._password = str(config["password"])
+        try:
+            self._password_salt = bytes.fromhex(str(config["password_salt_hex"]))
+        except ValueError:
+            self._password_salt = bytes.fromhex(str(DEFAULT_TRIAL_CONFIG["password_salt_hex"]))
+
+        self._primary_state_path, self._secondary_state_path, self._tertiary_state_path = self._resolve_state_paths()
+        self._machine_fingerprint = self._build_machine_fingerprint()
+        self._session_last_tick: float | None = None
+        self._state = self._load_state()
+
+    def _resolve_state_paths(self) -> tuple[Path, Path, Path | None]:
+        home = Path.home()
+        app_name = "UnificadorPDF"
+        file_name = "trial_state.dat"
+
+        if sys.platform == "win32":
+            local_root = Path(os.getenv("LOCALAPPDATA", str(home / "AppData" / "Local")))
+            roaming_root = Path(os.getenv("APPDATA", str(home / "AppData" / "Roaming")))
+            primary = local_root / app_name / file_name
+            secondary = roaming_root / app_name / file_name
+            return primary, secondary, None
+
+        if sys.platform == "darwin":
+            support_root = home / "Library" / "Application Support"
+            prefs_root = home / "Library" / "Preferences"
+            cache_root = home / "Library" / "Caches"
+            primary = support_root / app_name / file_name
+            secondary = prefs_root / app_name / file_name
+            tertiary = cache_root / app_name / file_name
+            return primary, secondary, tertiary
+
+        data_root = Path(os.getenv("XDG_DATA_HOME", str(home / ".local" / "share")))
+        config_root = Path(os.getenv("XDG_CONFIG_HOME", str(home / ".config")))
+        cache_root = Path(os.getenv("XDG_CACHE_HOME", str(home / ".cache")))
+        primary = data_root / app_name / file_name
+        secondary = config_root / app_name / file_name
+        tertiary = cache_root / app_name / file_name
+        return primary, secondary, tertiary
+
+    def _build_machine_fingerprint(self) -> str:
+        try:
+            username = getpass.getuser()
+        except Exception:
+            username = os.getenv("USERNAME", "")
+        raw = "|".join([
+            platform.system(),
+            platform.node(),
+            username,
+            os.getenv("COMPUTERNAME", ""),
+            os.getenv("USERNAME", ""),
+            hex(uuid.getnode()),
+        ])
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    def _crypto_key(self) -> bytes:
+        seed = f"{self._machine_fingerprint}|UNIFICADOR_PDF_TRIAL_V1"
+        return hashlib.sha256(seed.encode("utf-8")).digest()
+
+    def _xor_cipher(self, data: bytes) -> bytes:
+        key = self._crypto_key()
+        return bytes(b ^ key[i % len(key)] for i, b in enumerate(data))
+
+    def _encrypt_blob(self, data: bytes) -> bytes:
+        if win32crypt is not None:
+            return win32crypt.CryptProtectData(data, "Unificador PDF Trial", None, None, None, 0)
+        return self._xor_cipher(data)
+
+    def _decrypt_blob(self, data: bytes) -> bytes:
+        if win32crypt is not None:
+            return win32crypt.CryptUnprotectData(data, None, None, None, 0)[1]
+        return self._xor_cipher(data)
+
+    def _default_state(self) -> dict:
+        return {
+            "version": 1,
+            "machine": self._machine_fingerprint,
+            "first_success_ts": None,
+            "used_seconds": 0,
+            "failed_attempts": 0,
+            "blocked": False,
+            "blocked_reason": "",
+            "updated_at": int(time.time()),
+        }
+
+    def _encode_state(self, state: dict) -> bytes:
+        payload = json.dumps(state, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
+        signature = hmac.new(self._crypto_key(), payload, hashlib.sha256).digest()
+        blob = TRIAL_STATE_MAGIC + signature + payload
+        encrypted = self._encrypt_blob(blob)
+        return base64.b64encode(encrypted)
+
+    def _decode_state(self, raw: bytes) -> dict:
+        encrypted = base64.b64decode(raw)
+        blob = self._decrypt_blob(encrypted)
+        if not blob.startswith(TRIAL_STATE_MAGIC):
+            raise ValueError("invalid magic")
+        min_size = len(TRIAL_STATE_MAGIC) + hashlib.sha256().digest_size
+        if len(blob) <= min_size:
+            raise ValueError("invalid blob")
+        start = len(TRIAL_STATE_MAGIC)
+        end = start + hashlib.sha256().digest_size
+        signature = blob[start:end]
+        payload = blob[end:]
+        expected = hmac.new(self._crypto_key(), payload, hashlib.sha256).digest()
+        if not hmac.compare_digest(signature, expected):
+            raise ValueError("invalid signature")
+        return json.loads(payload.decode("utf-8"))
+
+    def _read_state_file(self, path: Path) -> bytes | None:
+        try:
+            if not path.exists():
+                return None
+            return path.read_bytes()
+        except OSError:
+            return None
+
+    def _write_state_file(self, path: Path, raw: bytes) -> None:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(raw)
+        except OSError:
+            pass
+
+    def _read_state_registry(self) -> bytes | None:
+        if sys.platform != "win32" or winreg is None:
+            return None
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, TRIAL_REGISTRY_PATH, 0, winreg.KEY_READ) as key:
+                value, _ = winreg.QueryValueEx(key, TRIAL_REGISTRY_VALUE)
+            if isinstance(value, bytes):
+                return value
+            if isinstance(value, str):
+                return value.encode("ascii")
+        except OSError:
+            return None
+        return None
+
+    def _write_state_registry(self, raw: bytes) -> None:
+        if sys.platform != "win32" or winreg is None:
+            return
+        try:
+            with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, TRIAL_REGISTRY_PATH, 0, winreg.KEY_WRITE) as key:
+                winreg.SetValueEx(key, TRIAL_REGISTRY_VALUE, 0, winreg.REG_SZ, raw.decode("ascii"))
+        except OSError:
+            pass
+
+    def _save_state(self) -> None:
+        self._state["updated_at"] = int(time.time())
+        raw = self._encode_state(self._state)
+        self._write_state_file(self._primary_state_path, raw)
+        self._write_state_file(self._secondary_state_path, raw)
+        if self._tertiary_state_path is not None:
+            self._write_state_file(self._tertiary_state_path, raw)
+        self._write_state_registry(raw)
+
+    def _load_state(self) -> dict:
+        sources: list[bytes] = []
+        primary_raw = self._read_state_file(self._primary_state_path)
+        secondary_raw = self._read_state_file(self._secondary_state_path)
+        tertiary_raw = None if self._tertiary_state_path is None else self._read_state_file(self._tertiary_state_path)
+        reg_raw = self._read_state_registry()
+
+        for raw in (primary_raw, secondary_raw, tertiary_raw, reg_raw):
+            if raw is not None:
+                sources.append(raw)
+
+        decoded_states: list[dict] = []
+        for raw in sources:
+            try:
+                decoded_states.append(self._decode_state(raw))
+            except (ValueError, json.JSONDecodeError, binascii.Error):
+                continue
+
+        if decoded_states:
+            state = max(decoded_states, key=lambda s: int(s.get("updated_at", 0)))
+        elif sources:
+            state = self._default_state()
+            state["blocked"] = True
+            state["blocked_reason"] = "integrity_error"
+        else:
+            state = self._default_state()
+
+        if state.get("machine") != self._machine_fingerprint:
+            state["blocked"] = True
+            state["blocked_reason"] = "machine_mismatch"
+
+        state.setdefault("first_success_ts", None)
+        state.setdefault("used_seconds", 0)
+        state.setdefault("failed_attempts", 0)
+        state.setdefault("blocked", False)
+        state.setdefault("blocked_reason", "")
+        self._state = state
+        self._save_state()
+        return state
+
+    def _set_blocked(self, reason: str) -> None:
+        if self._state.get("blocked"):
+            return
+        self._state["blocked"] = True
+        self._state["blocked_reason"] = reason
+        self._save_state()
+
+    def is_blocked(self) -> bool:
+        if self._state.get("blocked"):
+            return True
+
+        if int(self._state.get("failed_attempts", 0)) >= self._max_login_attempts:
+            self._set_blocked("too_many_attempts")
+            return True
+
+        if self.remaining_seconds() <= 0:
+            self._set_blocked("trial_expired")
+            return True
+        return False
+
+    def remaining_seconds(self) -> int:
+        used = int(self._state.get("used_seconds", 0))
+        return max(self._trial_duration_seconds - used, 0)
+
+    def attempts_left(self) -> int:
+        return max(self._max_login_attempts - int(self._state.get("failed_attempts", 0)), 0)
+
+    def trial_minutes(self) -> int:
+        return self._trial_duration_seconds // 60
+
+    def verify_password(self, candidate: str) -> bool:
+        candidate_hash = hashlib.pbkdf2_hmac(
+            "sha256", candidate.encode("utf-8"), self._password_salt, self._pbkdf2_iterations
+        )
+        expected_hash = hashlib.pbkdf2_hmac(
+            "sha256", self._password.encode("utf-8"), self._password_salt, self._pbkdf2_iterations
+        ).hex()
+        return hmac.compare_digest(candidate_hash.hex(), expected_hash)
+
+    def register_failed_attempt(self) -> None:
+        self._state["failed_attempts"] = int(self._state.get("failed_attempts", 0)) + 1
+        if int(self._state["failed_attempts"]) >= self._max_login_attempts:
+            self._state["blocked"] = True
+            self._state["blocked_reason"] = "too_many_attempts"
+        self._save_state()
+
+    def register_success(self) -> None:
+        if self._state.get("first_success_ts") is None:
+            self._state["first_success_ts"] = int(time.time())
+        self._state["failed_attempts"] = 0
+        self._save_state()
+
+    def start_usage_session(self) -> None:
+        if self._session_last_tick is None:
+            self._session_last_tick = time.perf_counter()
+
+    def consume_usage_time(self) -> None:
+        if self._session_last_tick is None:
+            return
+        now = time.perf_counter()
+        elapsed = now - self._session_last_tick
+        whole_seconds = int(elapsed)
+        if whole_seconds <= 0:
+            return
+        self._state["used_seconds"] = int(self._state.get("used_seconds", 0)) + whole_seconds
+        self._session_last_tick += whole_seconds
+        self._save_state()
+
+    def end_usage_session(self) -> None:
+        self.consume_usage_time()
+        self._session_last_tick = None
+
+    def force_expired_block(self) -> None:
+        self._state["blocked"] = True
+        self._state["blocked_reason"] = "trial_expired"
+        self._save_state()
+
+    def blocked_message(self) -> str:
+        reason = self._state.get("blocked_reason") or "manual"
+        minutes = self.trial_minutes()
+        messages = {
+            "trial_expired": f"La prueba de {minutes} minutos ha finalizado y esta version quedo bloqueada.",
+            "too_many_attempts": "Se supero el limite de intentos fallidos. La aplicacion quedo bloqueada.",
+            "integrity_error": "Se detecto manipulacion o corrupcion de la licencia de prueba.",
+            "machine_mismatch": "Esta licencia de prueba no pertenece a este equipo.",
+            "manual": "Aplicacion bloqueada.",
+        }
+        return messages.get(reason, messages["manual"])
 
 # ---------------------------------------------------------------------------
 # Utility — natural sort
@@ -1772,8 +2138,11 @@ class LogPanel:
 # ===========================================================================
 
 class UnificadorApp:
-    def __init__(self, page: ft.Page):
+    def __init__(self, page: ft.Page, trial_guard: TrialAccessGuard | None = None):
         self.page = page
+        self._trial_guard = trial_guard
+        if self._trial_guard is not None:
+            self._trial_guard.start_usage_session()
         self._log_queue: queue.Queue = queue.Queue()
         self._running = False
         self._polling_active = True
@@ -1807,6 +2176,19 @@ class UnificadorApp:
         self.picker    = Picker(self.page)
         self._manual   = ManualTab(self.page, self.picker, self._qlog, self._sync_ui_state)
         self._log_panel = LogPanel(self.page)
+        self._trial_timer_text = ft.Text(
+            "",
+            size=12,
+            color="#FFF59D",
+            weight=ft.FontWeight.BOLD,
+            visible=self._trial_guard is not None,
+        )
+        self._trial_timer_icon = ft.Icon(
+            ft.Icons.TIMER_OUTLINED,
+            size=16,
+            color="#FFF59D",
+            visible=self._trial_guard is not None,
+        )
 
         # ── Progress & status ─────────────────────────────────────────────
         self._progress = ft.ProgressBar(
@@ -1838,6 +2220,8 @@ class UnificadorApp:
                 ft.Text("Unificador de PDFs", size=16,
                         weight=ft.FontWeight.BOLD, color="#FFFFFF"),
                 ft.Container(expand=True),
+                self._trial_timer_icon,
+                self._trial_timer_text,
                 self._progress_ring,
                 self._status_text,
                 self._start_btn,
@@ -1870,6 +2254,47 @@ class UnificadorApp:
         )
 
         self._log_panel.append("Listo. Agrega archivos y presiona 'Guardar y unir'.")
+        self._start_trial_countdown()
+
+    def _start_trial_countdown(self):
+        if not self._trial_guard:
+            return
+
+        async def _task():
+            while self._polling_active:
+                self._trial_guard.consume_usage_time()
+                if self._trial_guard.is_blocked() or self._trial_guard.remaining_seconds() <= 0:
+                    self._trial_guard.end_usage_session()
+                    self._trial_guard.force_expired_block()
+                    self._show_blocked_screen(self._trial_guard.blocked_message())
+                    return
+
+                remaining = self._trial_guard.remaining_seconds()
+                minutes, seconds = divmod(remaining, 60)
+                self._trial_timer_text.value = f"Prueba: {minutes:02d}:{seconds:02d}"
+                try:
+                    self.page.update()
+                except Exception:
+                    return
+                await asyncio.sleep(1)
+
+        self.page.run_task(_task)
+
+    def _show_blocked_screen(self, message: str):
+        self._polling_active = False
+        if self._trial_guard is not None:
+            self._trial_guard.end_usage_session()
+        if self._poll_timer is not None:
+            try:
+                self._poll_timer.cancel()
+            except Exception:
+                pass
+        self.page.clean()
+        self.page.add(_build_blocked_content(message))
+        try:
+            self.page.update()
+        except Exception:
+            pass
 
     def _sync_ui_state(self):
         # update status text with file count
@@ -1918,6 +2343,8 @@ class UnificadorApp:
 
     def _on_page_disconnect(self, _):
         self._polling_active = False
+        if self._trial_guard is not None:
+            self._trial_guard.end_usage_session()
 
     # --- merge ---------------------------------------------------------------
 
@@ -2062,6 +2489,8 @@ class UnificadorApp:
 
     def _on_restart(self, _):
         self._polling_active = False
+        if self._trial_guard is not None:
+            self._trial_guard.end_usage_session()
         try:
             subprocess.Popen([sys.executable] + sys.argv)
         except Exception as e:
@@ -2076,8 +2505,129 @@ class UnificadorApp:
 #  Flet entry-point
 # ---------------------------------------------------------------------------
 
+def _build_blocked_content(message: str) -> ft.Control:
+    return ft.Container(
+        content=ft.Column([
+            ft.Icon(ft.Icons.LOCK_OUTLINE, size=54, color=DANGER),
+            ft.Text("Aplicacion bloqueada", size=22,
+                    weight=ft.FontWeight.BOLD, color=TEXT_MAIN),
+            ft.Text(message, size=13, color=TEXT_SUB, text_align=ft.TextAlign.CENTER),
+            ft.Text("Contacta al administrador para una version habilitada.",
+                    size=12, color=TEXT_SUB, text_align=ft.TextAlign.CENTER),
+        ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=10),
+        alignment=ft.Alignment(0, 0),
+        expand=True,
+        padding=24,
+    )
+
+
+def _show_blocked_page(page: ft.Page, guard: TrialAccessGuard) -> None:
+    page.title = "Unificador de PDFs - Bloqueado"
+    page.theme_mode = ft.ThemeMode.LIGHT
+    page.padding = 0
+    page.bgcolor = SURFACE
+    page.clean()
+    page.add(_build_blocked_content(guard.blocked_message()))
+    page.update()
+
+
+def _show_login_page(page: ft.Page, guard: TrialAccessGuard) -> None:
+    page.title = "Unificador de PDFs - Acceso"
+    page.theme_mode = ft.ThemeMode.LIGHT
+    page.padding = 0
+    page.bgcolor = SURFACE
+
+    attempts_text = ft.Text(
+        f"Intentos restantes: {guard.attempts_left()}",
+        size=12,
+        color=TEXT_SUB,
+    )
+    feedback_text = ft.Text("", size=12, color=DANGER)
+    password_field = ft.TextField(
+        label="Contrasena de acceso",
+        password=True,
+        can_reveal_password=True,
+        autofocus=True,
+        width=320,
+    )
+
+    def _login(_):
+        if guard.is_blocked():
+            _show_blocked_page(page, guard)
+            return
+
+        if guard.verify_password(password_field.value or ""):
+            guard.register_success()
+            if guard.is_blocked():
+                _show_blocked_page(page, guard)
+                return
+            page.clean()
+            UnificadorApp(page, trial_guard=guard)
+            return
+
+        guard.register_failed_attempt()
+        if guard.is_blocked():
+            _show_blocked_page(page, guard)
+            return
+
+        password_field.value = ""
+        feedback_text.value = "Contrasena incorrecta."
+        attempts_text.value = f"Intentos restantes: {guard.attempts_left()}"
+        page.update()
+
+    password_field.on_submit = _login
+
+    card = ft.Container(
+        content=ft.Column([
+            ft.Icon(ft.Icons.ADMIN_PANEL_SETTINGS_OUTLINED, size=48, color=PRIMARY),
+            ft.Text("Version de prueba protegida", size=20,
+                    weight=ft.FontWeight.BOLD, color=TEXT_MAIN),
+            ft.Text(
+                f"Ingresa la contrasena para iniciar. Esta version dura {guard.trial_minutes()} minutos desde el primer acceso valido.",
+                size=12,
+                color=TEXT_SUB,
+                text_align=ft.TextAlign.CENTER,
+                width=360,
+            ),
+            password_field,
+            attempts_text,
+            feedback_text,
+            ft.Button(
+                content="Ingresar",
+                icon=ft.Icons.LOCK_OPEN,
+                on_click=_login,
+                bgcolor=PRIMARY,
+                color="#FFFFFF",
+                style=ft.ButtonStyle(
+                    animation_duration=200,
+                    shape=ft.RoundedRectangleBorder(radius=8),
+                ),
+            ),
+        ], spacing=10, horizontal_alignment=ft.CrossAxisAlignment.CENTER),
+        bgcolor=CARD_BG,
+        border=ft.Border.all(1, CARD_BORDER),
+        border_radius=14,
+        padding=24,
+    )
+
+    page.clean()
+    page.add(
+        ft.Container(
+            content=card,
+            alignment=ft.Alignment(0, 0),
+            expand=True,
+            padding=22,
+        )
+    )
+    page.update()
+
+
 def main(page: ft.Page):
-    UnificadorApp(page)
+    guard = TrialAccessGuard()
+    if guard.is_blocked():
+        _show_blocked_page(page, guard)
+        return
+    _show_login_page(page, guard)
 
 
 def run_app():

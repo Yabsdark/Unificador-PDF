@@ -1,5 +1,8 @@
 # -*- mode: python ; coding: utf-8 -*-
 
+import os
+import sys
+
 from PyInstaller.utils.hooks import collect_submodules, collect_data_files, collect_all
 
 block_cipher = None
@@ -9,9 +12,13 @@ hiddenimports += collect_submodules('ttkbootstrap')
 hiddenimports += collect_submodules('pypdf')
 hiddenimports += collect_submodules('PIL')
 hiddenimports += collect_submodules('flet')
+hiddenimports += collect_submodules('Src')
 hiddenimports += [
     'PIL._imagingtk',
     'PIL._tkinter_finder',
+    'Src',
+    'Src.view',
+    'Src.view.app_flet',
 ]
 
 datas = []
@@ -26,20 +33,33 @@ datas += fd_datas
 binaries += fd_binaries
 hiddenimports += fd_hiddenimports
 
-# pywin32 / COM automation (needed for Excel -> PDF export)
+# Shared project modules
 hiddenimports += [
-    'pythoncom',
-    'pywintypes',
-    'win32com',
-    'win32com.client',
     'Src.Model.anexos_merge',
     'Src.Model.manual_merge',
 ]
 
+# pywin32 / COM automation (Windows only)
+if sys.platform == 'win32':
+    hiddenimports += [
+        'pythoncom',
+        'pywintypes',
+        'win32com',
+        'win32com.client',
+    ]
+
+obf_dir = os.environ.get('UPDF_OBF_DIR')
+analysis_script = 'main.py'
+analysis_pathex = ['.', './Src']
+
+if obf_dir:
+    analysis_script = os.path.join(obf_dir, 'main.py')
+    analysis_pathex = [obf_dir, os.path.join(obf_dir, 'Src')] + analysis_pathex
+
 
 a = Analysis(
-    ['main.py'],
-    pathex=['.', './Src'],
+    [analysis_script],
+    pathex=analysis_pathex,
     binaries=binaries,
     datas=datas,
     hiddenimports=hiddenimports,

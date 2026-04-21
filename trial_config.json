@@ -1,0 +1,7 @@
+{
+  "password": "Produccion2026!",
+  "duration_minutes": 2,
+  "max_attempts": 3,
+  "pbkdf2_iterations": 240000,
+  "password_salt_hex": "819cca333ec1808bf66108aff8bc8fd8"
+}
