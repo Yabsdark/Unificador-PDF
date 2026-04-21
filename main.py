@@ -15,10 +15,11 @@ def _ensure_src_on_path() -> None:
 
 def main() -> None:
     _ensure_src_on_path()
-    from Src.view.app import main as app_main
+    from Src.view.app_flet import run_app
 
-    app_main()
+    run_app()
 
+# Entry point for PyInstaller
 
 if __name__ == "__main__":
     main()

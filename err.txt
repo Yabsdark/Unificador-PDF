@@ -1,0 +1,11 @@
+Exception ignored in: <module 'threading' from 'C:\\Users\\Conalep2\\AppData\\Local\\Programs\\Python\\Python312\\Lib\\threading.py'>
+Traceback (most recent call last):
+  File "C:\Users\Conalep2\AppData\Local\Programs\Python\Python312\Lib\threading.py", line 1624, in _shutdown
+    lock.acquire()
+  File "C:\Users\Conalep2\Documents\Python programas\Aud\Unificador PDF\.venv\Lib\site-packages\flet\app.py", line 245, in exit_gracefully
+    loop.call_soon_threadsafe(terminate.set)
+  File "C:\Users\Conalep2\AppData\Local\Programs\Python\Python312\Lib\asyncio\base_events.py", line 844, in call_soon_threadsafe
+    self._check_closed()
+  File "C:\Users\Conalep2\AppData\Local\Programs\Python\Python312\Lib\asyncio\base_events.py", line 545, in _check_closed
+    raise RuntimeError('Event loop is closed')
+RuntimeError: Event loop is closed

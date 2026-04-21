@@ -1,12 +1,30 @@
 # -*- mode: python ; coding: utf-8 -*-
 
-from PyInstaller.utils.hooks import collect_submodules
+from PyInstaller.utils.hooks import collect_submodules, collect_data_files, collect_all
 
 block_cipher = None
 
 hiddenimports = []
 hiddenimports += collect_submodules('ttkbootstrap')
 hiddenimports += collect_submodules('pypdf')
+hiddenimports += collect_submodules('PIL')
+hiddenimports += collect_submodules('flet')
+hiddenimports += [
+    'PIL._imagingtk',
+    'PIL._tkinter_finder',
+]
+
+datas = []
+datas += collect_data_files('ttkbootstrap')
+datas += collect_data_files('flet')
+
+binaries = []
+
+# Include full desktop runtime (flet_desktop/app with flet.exe and DLLs)
+fd_datas, fd_binaries, fd_hiddenimports = collect_all('flet_desktop')
+datas += fd_datas
+binaries += fd_binaries
+hiddenimports += fd_hiddenimports
 
 # pywin32 / COM automation (needed for Excel -> PDF export)
 hiddenimports += [
@@ -22,8 +40,8 @@ hiddenimports += [
 a = Analysis(
     ['main.py'],
     pathex=['.', './Src'],
-    binaries=[],
-    datas=[],
+    binaries=binaries,
+    datas=datas,
     hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},
