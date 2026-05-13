@@ -5,3 +5,4 @@ pywin32>=306
 pyinstaller>=6.0
 flet>=0.21.0
 pypdfium2>=4.30.0
+cryptography

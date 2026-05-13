@@ -1,0 +1,239 @@
+# Unificador de PDFs
+
+Aplicacion de escritorio en Python/Flet para:
+
+- unir PDFs
+- convertir y unir archivos `PDF`, `Word`, `Excel` y `XML`
+- trabajar en modo manual y con flujos de anexos
+
+## Como correr la app
+
+### Desde Python
+
+```powershell
+& ".\.venv\Scripts\python.exe" ".\main.py"
+```
+
+### Ejecutable portable
+
+```text
+dist\UnificadorPDF.exe
+```
+
+### Instalador de Windows
+
+```text
+release\UnificadorPDF-Setup.exe
+```
+
+## Sistema de licencias
+
+La app usa una licencia local, offline y firmada digitalmente.
+
+Eso significa:
+
+- no necesita internet para validar
+- la licencia puede expirar
+- la licencia puede ir ligada a una maquina especifica
+- la app verifica la firma digital antes de abrir
+
+## Como funciona
+
+Hay dos llaves:
+
+1. `llave privada`
+   Sirve para generar licencias validas. Solo el dueño del programa debe tenerla.
+
+2. `llave publica`
+   Va embebida dentro de la app y sirve para verificar que la licencia sea autentica.
+
+En este proyecto:
+
+- la validacion principal vive en `Src/Model/license_guard.py`
+- la llave publica vive en `Src/config/license_public.py`
+- la llave privada se guarda en `.secrets/license_ed25519_private.pem`
+
+## Flujo real de uso
+
+### Para el dueño del sistema
+
+1. Conserva la llave privada.
+2. Genera una licencia para un cliente.
+3. Le comparte al cliente el texto de la licencia.
+
+### Para el cliente
+
+1. Abre la app.
+2. Ve la pantalla de activacion.
+3. Copia el `ID del equipo` que aparece en pantalla.
+4. Te lo manda.
+5. Recibe su licencia.
+6. La pega en el campo `Licencia`.
+7. Presiona `Activar y abrir`.
+
+Cuando la licencia es valida, la app la guarda localmente y ya no la vuelve a pedir en cada arranque.
+
+## Donde se guarda la licencia activada
+
+En Windows se guarda en:
+
+```text
+%APPDATA%\UnificadorPDF\activation.dat
+```
+
+El boton `Borrar licencia local` solo elimina esa activacion local para que la app vuelva a pedir licencia.
+
+## Inicializar llaves
+
+Si es la primera vez que usaras el sistema de licencias, genera el par de llaves con:
+
+```powershell
+& ".\.venv\Scripts\python.exe" ".\init_license_keys.py"
+```
+
+Eso crea:
+
+- `.secrets/license_ed25519_private.pem`
+- `Src/config/license_public.py`
+
+### Regenerar llaves
+
+```powershell
+& ".\.venv\Scripts\python.exe" ".\init_license_keys.py" --force
+```
+
+Importante:
+
+- si regeneras llaves, las licencias anteriores dejan de servir
+- despues debes volver a construir el ejecutable
+
+## Generar licencias
+
+La licencia ya se puede emitir usando el mismo `ID del equipo` que la app le muestra al cliente.
+
+### Licencia para la maquina actual
+
+```powershell
+& ".\.venv\Scripts\python.exe" ".\generate_license.py" --licensee "Cliente Demo" --days 30 --machine CURRENT
+```
+veo que anotar 3 puntos es arriesgado pero es mejor anotar de dos en dos
+`CURRENT` usa automaticamente el `ID del equipo` de la maquina donde ejecutas el comando.
+
+### Licencia para un cliente remoto usando su ID
+
+Si el cliente te manda un ID como este:
+
+```text
+AD71-F994-F6EB-8A1C-4751
+```
+
+entonces generas la licencia asi:
+
+```powershell
+& ".\.venv\Scripts\python.exe" ".\generate_license.py" --licensee "Cliente Demo" --days 30 --machine "AD71-F994-F6EB-8A1C-4751"
+```
+
+### Guardar licencia en archivo
+
+```powershell
+& ".\.venv\Scripts\python.exe" ".\generate_license.py" --licensee "Cliente Demo" --days 30 --machine CURRENT --out ".\cliente-demo.license"
+```
+
+### Licencia abierta para cualquier maquina
+
+```powershell
+& ".\.venv\Scripts\python.exe" ".\generate_license.py" --licensee "Cliente General" --days 30 --machine ANY
+```
+
+### Licencia con fecha exacta
+
+```powershell
+& ".\.venv\Scripts\python.exe" ".\generate_license.py" --licensee "Cliente Demo" --expires 2026-12-31 --machine CURRENT
+```
+
+## Que valida la app
+
+Cuando pegas una licencia, la app revisa:
+
+- que el formato sea correcto
+- que la firma digital sea valida
+- que la licencia pertenezca al producto correcto
+- que no este vencida
+- que la licencia corresponda a la maquina correcta, si no es `ANY`
+
+Si todo pasa, la activacion se guarda localmente.
+
+## Seguridad
+
+Este esquema es mucho mejor que un PIN fijo, porque usa firma digital real.
+
+Pero hay que tener claro que:
+
+- sigue siendo una app local
+- no existe proteccion perfecta del lado cliente
+- la licencia sirve para control comercial y operativo, no para blindaje absoluto
+
+## Archivo mas importante
+
+No pierdas este archivo:
+
+```text
+.secrets/license_ed25519_private.pem
+```
+
+Si lo pierdes:
+
+- ya no podras generar nuevas licencias con esa llave
+
+Si alguien mas lo obtiene:
+
+- podria emitir licencias validas para tu aplicacion
+
+## Build de release
+
+### Solo ejecutable
+
+```powershell
+& powershell -ExecutionPolicy Bypass -File ".\build_exe.ps1"
+```
+
+### Ejecutable + instalador
+
+```powershell
+& powershell -ExecutionPolicy Bypass -File ".\build_release.ps1"
+```
+
+Salida esperada:
+
+- `dist\UnificadorPDF.exe`
+- `release\UnificadorPDF-Setup.exe`
+
+## Notas de plataforma
+
+La fase actual esta orientada a Windows.
+
+Partes del sistema dependen de:
+
+- `pywin32`
+- Microsoft Excel / Word via COM
+- Chrome o Edge para `XML -> PDF`
+
+Por eso el comportamiento de produccion esta pensado primero para Windows.
+
+Qué trae una licencia
+La licencia contiene datos como:
+
+nombre del cliente
+fecha de expiración
+producto (UnificadorPDF)
+equipo permitido
+serial interno
+features
+Eso se arma y valida en Src/Model/license_guard.py.
+
+Tambien algo nuevo es que puede imprimir en volumen todavia no le eh calado al 100 
+
+entonce la cosa es esa tu persona del futuro puedes lograrlo no le heches ganas la verdad solo disfruta la vida
+se que quieres esos millones pero esos millones aqui no los consigues 
+
+a veces existen como que errores en los pdf que todavia no eh manejado 

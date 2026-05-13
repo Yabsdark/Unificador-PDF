@@ -31,6 +31,16 @@ def _ensure_src_importable() -> None:
 
 _ensure_src_importable()
 
+from Src.Model.license_guard import (
+    clear_installed_license,
+    describe_installed_license,
+    get_machine_request_code,
+    get_product_name,
+    install_license_token,
+    load_installed_license,
+)
+from Src.Model.pdf_print import PdfPrintError, list_printers, print_pdf
+
 # ---------------------------------------------------------------------------
 # Palette & theme helpers
 # ---------------------------------------------------------------------------
@@ -217,6 +227,23 @@ def _icon_btn(icon: str, tooltip: str, on_click, color: str = PRIMARY) -> ft.Ico
         icon_size=20, on_click=on_click,
         style=ft.ButtonStyle(animation_duration=150),
     )
+
+
+def _copy_text_to_clipboard(text: str) -> None:
+    if sys.platform.startswith("win"):
+        result = subprocess.run(
+            ["cmd", "/c", "clip"],
+            input=text or "",
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        if result.returncode == 0:
+            return
+        detail = (result.stderr or result.stdout or "").strip()
+        raise RuntimeError(detail or "No se pudo copiar al portapapeles.")
+
+    raise RuntimeError("No hay soporte de portapapeles configurado para esta plataforma.")
 
 def _primary_btn(text: str, on_click, icon: str | None = None,
                  bgcolor: str = PRIMARY) -> ft.Button:
@@ -758,6 +785,7 @@ KIND_COLORS = {
     "pdf":     ("#C62828", "#FFEBEE"),
     "excel":   ("#2E7D32", "#E8F5E9"),
     "word":    ("#1565C0", "#E3F2FD"),
+    "xml":     ("#EF6C00", "#FFF3E0"),
     "unknown": ("#616161", "#F5F5F5"),
 }
 
@@ -907,7 +935,7 @@ class ManualTab:
                 ft.Text("Arrastra archivos aquí o usa los botones de arriba",
                         size=14, color="#9E9E9E",
                         weight=ft.FontWeight.W_500),
-                ft.Text("PDF · Word · Excel — en cualquier combinación",
+                ft.Text("PDF · Word · Excel · XML — en cualquier combinación",
                         size=12, color="#BDBDBD"),
             ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=8),
             alignment=ft.Alignment(0, 0),
@@ -1631,7 +1659,7 @@ class ManualTab:
     def _on_add_files(self, _):
         self.picker.pick_files(
             self._after_add_files,
-            allowed_extensions=["pdf", "doc", "docx", "xls", "xlsx", "xlsm"],
+            allowed_extensions=["pdf", "doc", "docx", "xls", "xlsx", "xlsm", "xml"],
         )
 
     def _after_add_files(self, e: ft.FilePickerResultEvent):
@@ -1646,7 +1674,7 @@ class ManualTab:
     def _after_add_folder(self, e: ft.FilePickerResultEvent):
         if not e.path:
             return
-        supported = {".pdf", ".doc", ".docx", ".xls", ".xlsx", ".xlsm"}
+        supported = {".pdf", ".doc", ".docx", ".xls", ".xlsx", ".xlsm", ".xml"}
 
         found: list[str] = []
         for root_dir, _dirs, files in os.walk(e.path):
@@ -1768,12 +1796,164 @@ class LogPanel:
 
 
 # ===========================================================================
+#  LICENSE GATE
+# ===========================================================================
+
+class LicenseGate:
+    def __init__(self, page: ft.Page, on_success: Callable, initial_status):
+        self.page = page
+        self.on_success = on_success
+        self.initial_status = initial_status
+        self._token_field = ft.TextField(
+            label="Licencia",
+            hint_text="Pega aqui la licencia firmada",
+            multiline=True,
+            min_lines=4,
+            max_lines=7,
+            border_color=CARD_BORDER,
+        )
+        self._message = ft.Text("", size=12, color=TEXT_SUB)
+        self._stored_status = ft.Text("", size=12, color=TEXT_SUB)
+        self._machine_code = ft.TextField(
+            label="ID del equipo",
+            value=get_machine_request_code(),
+            read_only=True,
+            border_color=CARD_BORDER,
+            text_style=ft.TextStyle(font_family="monospace"),
+        )
+
+    def _setup_page(self):
+        p = self.page
+        p.title = f"Activacion | {get_product_name()}"
+        p.theme_mode = ft.ThemeMode.LIGHT
+        p.theme = ft.Theme(
+            color_scheme_seed=PRIMARY,
+            visual_density=ft.VisualDensity.STANDARD,
+        )
+        p.bgcolor = SURFACE
+        p.padding = 0
+        p.window.width = 920
+        p.window.height = 680
+        p.window.min_width = 760
+        p.window.min_height = 560
+        p.fonts = {"monospace": "Consolas"}
+
+    def _refresh_status(self):
+        status = self.initial_status
+        self._stored_status.value = status.message
+        self._stored_status.color = WARNING if status.source == "stored" else TEXT_SUB
+        if status.claims:
+            self._message.value = (
+                f"Cliente: {status.claims.licensee} · Vence: {status.claims.expires_on.isoformat()}"
+            )
+            self._message.color = TEXT_SUB
+        else:
+            self._message.value = "Solicita una licencia ligada a este equipo o una licencia abierta."
+            self._message.color = TEXT_SUB
+
+    def _copy_machine_code(self, _):
+        try:
+            page_clipboard = getattr(self.page, "set_clipboard", None)
+            if callable(page_clipboard):
+                page_clipboard(self._machine_code.value or "")
+            else:
+                _copy_text_to_clipboard(self._machine_code.value or "")
+            _snack(self.page, "ID del equipo copiado.")
+        except Exception as exc:
+            _snack(self.page, f"No se pudo copiar el ID del equipo: {exc}", color=DANGER)
+
+    def _clear_local_license(self, _):
+        clear_installed_license()
+        self.initial_status = load_installed_license()
+        self._refresh_status()
+        _snack(self.page, "Licencia local eliminada.", color=WARNING)
+        self.page.update()
+
+    def _activate(self, _):
+        status = install_license_token(self._token_field.value or "")
+        self._stored_status.value = status.message
+        self._stored_status.color = SUCCESS if status.valid else DANGER
+        if status.valid:
+            self._token_field.value = ""
+            self.page.update()
+            self.on_success(status)
+            return
+        self.page.update()
+
+    def show(self):
+        self._setup_page()
+        self._refresh_status()
+        self.page.controls.clear()
+
+        hero = ft.Container(
+            content=ft.Column([
+                ft.Icon(ft.Icons.LOCK_OPEN_ROUNDED, size=52, color=PRIMARY),
+                ft.Text(
+                    f"{get_product_name()} - Activacion",
+                    size=24,
+                    weight=ft.FontWeight.BOLD,
+                    color=TEXT_MAIN,
+                ),
+                ft.Text(
+                    "Antes de abrir la aplicacion, valida una licencia local con fecha de expiracion.",
+                    size=13,
+                    color=TEXT_SUB,
+                    text_align=ft.TextAlign.CENTER,
+                ),
+            ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=10),
+        )
+
+        machine_card = _card(
+            _section_title("Equipo actual"),
+            _section_hint("Comparte este ID; ese mismo valor se usa para generar la licencia ligada al equipo."),
+            self._machine_code,
+            ft.Row([
+                _outline_btn("Copiar ID", self._copy_machine_code, icon=ft.Icons.CONTENT_COPY),
+                _outline_btn("Borrar licencia local", self._clear_local_license, icon=ft.Icons.DELETE_OUTLINE, color=WARNING),
+            ], spacing=10, wrap=True),
+        )
+
+        activation_card = _card(
+            _section_title("Activar licencia"),
+            _section_hint("Pega la licencia firmada y se guardara localmente para aperturas futuras."),
+            self._token_field,
+            self._stored_status,
+            self._message,
+            ft.Row([
+                _primary_btn("Activar y abrir", self._activate, icon=ft.Icons.VERIFIED_USER),
+            ], spacing=10),
+        )
+
+        self.page.add(
+            ft.Container(
+                content=ft.Column([
+                    hero,
+                    ft.Container(
+                        content=ft.ResponsiveRow([
+                            ft.Container(content=machine_card, col={"sm": 12, "md": 6}),
+                            ft.Container(content=activation_card, col={"sm": 12, "md": 6}),
+                        ], run_spacing=16, spacing=16),
+                        width=920,
+                    ),
+                ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=18),
+                alignment=ft.Alignment(0, 0),
+                padding=ft.Padding.symmetric(horizontal=20, vertical=28),
+                expand=True,
+            )
+        )
+        self.page.update()
+
+
+# ===========================================================================
 #  MAIN APP
 # ===========================================================================
 
 class UnificadorApp:
-    def __init__(self, page: ft.Page):
+    def __init__(self, page: ft.Page, license_status=None):
         self.page = page
+        self.license_status = license_status
+        self._last_output_paths: list[str] = []
+        self._available_printers = []
         self._log_queue: queue.Queue = queue.Queue()
         self._running = False
         self._polling_active = True
@@ -1807,6 +1987,11 @@ class UnificadorApp:
         self.picker    = Picker(self.page)
         self._manual   = ManualTab(self.page, self.picker, self._qlog, self._sync_ui_state)
         self._log_panel = LogPanel(self.page)
+        self._license_text = ft.Text(
+            describe_installed_license(self.license_status),
+            size=11,
+            color="rgba(255,255,255,0.78)",
+        )
 
         # ── Progress & status ─────────────────────────────────────────────
         self._progress = ft.ProgressBar(
@@ -1818,6 +2003,28 @@ class UnificadorApp:
             color=PRIMARY, visible=False,
         )
         self._status_text = ft.Text("Listo.", size=12, color=TEXT_SUB)
+        self._print_after_merge = ft.Checkbox(
+            label="Imprimir PDFs unidos al terminar",
+            value=False,
+            check_color="#FFFFFF",
+            fill_color=PRIMARY,
+            active_color="#FFFFFF",
+        )
+        self._printer_dropdown = ft.Dropdown(
+            width=340,
+            dense=True,
+            hint_text="Impresora",
+            border_color=CARD_BORDER,
+            on_select=lambda _: self._update_print_controls(),
+        )
+        self._printer_info = ft.Text("Cargando impresoras...", size=11, color=TEXT_SUB)
+        self._refresh_printers_btn = ft.IconButton(
+            ft.Icons.REFRESH,
+            icon_color=PRIMARY,
+            tooltip="Actualizar impresoras",
+            icon_size=18,
+            on_click=self._on_refresh_printers,
+        )
 
         # ── CTA button ───────────────────────────────────────────────────
         self._start_btn = ft.Button(
@@ -1838,6 +2045,7 @@ class UnificadorApp:
                 ft.Text("Unificador de PDFs", size=16,
                         weight=ft.FontWeight.BOLD, color="#FFFFFF"),
                 ft.Container(expand=True),
+                self._license_text,
                 self._progress_ring,
                 self._status_text,
                 self._start_btn,
@@ -1855,12 +2063,27 @@ class UnificadorApp:
             shadow=ft.BoxShadow(blur_radius=6, color="#22000000",
                                 offset=ft.Offset(0, 2)),
         )
+        print_bar = ft.Container(
+            content=ft.Column([
+                ft.Row([
+                    ft.Icon(ft.Icons.PRINT, size=18, color=PRIMARY),
+                    self._printer_dropdown,
+                    self._refresh_printers_btn,
+                    self._print_after_merge,
+                ], spacing=10, vertical_alignment=ft.CrossAxisAlignment.CENTER, wrap=True),
+                self._printer_info,
+            ], spacing=6),
+            bgcolor="#F8FBFF",
+            border=ft.Border(bottom=ft.BorderSide(width=1, color=CARD_BORDER)),
+            padding=ft.Padding.symmetric(horizontal=16, vertical=8),
+        )
 
         # ── Main layout: appbar + list (expand) + thin log strip ─────────
         self.page.add(
             ft.Column([
                 appbar,
                 self._progress,
+                print_bar,
                 ft.Container(
                     content=self._manual.view,
                     expand=True,
@@ -1869,7 +2092,125 @@ class UnificadorApp:
             ], spacing=0, expand=True)
         )
 
+        self._load_printers()
         self._log_panel.append("Listo. Agrega archivos y presiona 'Guardar y unir'.")
+
+    def _load_printers(self, preferred: str | None = None):
+        selected = preferred or self._printer_dropdown.value
+        try:
+            printers = list_printers()
+        except Exception as exc:
+            self._available_printers = []
+            self._printer_dropdown.options = []
+            self._printer_dropdown.value = None
+            self._printer_dropdown.disabled = True
+            self._printer_info.value = f"No se pudieron cargar las impresoras: {exc}"
+            self._printer_info.color = DANGER
+            self._update_print_controls()
+            return
+
+        self._available_printers = printers
+        self._printer_dropdown.options = [
+            ft.DropdownOption(
+                key=printer.name,
+                text=f"{printer.name} (predeterminada)" if printer.is_default else printer.name,
+            )
+            for printer in printers
+        ]
+
+        if not printers:
+            self._printer_dropdown.value = None
+            self._printer_dropdown.disabled = True
+            self._printer_info.value = "No hay impresoras instaladas en Windows."
+            self._printer_info.color = WARNING
+            self._update_print_controls()
+            return
+
+        fallback = next((printer.name for printer in printers if printer.is_default), printers[0].name)
+        valid_names = {printer.name for printer in printers}
+        self._printer_dropdown.value = selected if selected in valid_names else fallback
+        self._printer_dropdown.disabled = False
+        self._printer_info.color = TEXT_SUB
+        self._update_print_controls()
+
+    def _update_print_controls(self):
+        selected = self._printer_dropdown.value
+        printer = next((item for item in self._available_printers if item.name == selected), None)
+
+        if printer is None:
+            if self._available_printers:
+                self._printer_info.value = "Selecciona una impresora para imprimir."
+                self._printer_info.color = WARNING
+            return
+
+        default_label = " · predeterminada" if printer.is_default else ""
+        jobs_label = f" · {printer.jobs} trabajo(s)" if printer.jobs else ""
+        batch_label = (
+            f" · ultimo lote: {len(self._last_output_paths)} PDF(s)"
+            if self._last_output_paths else ""
+        )
+        self._printer_info.value = f"{printer.name}{default_label} · {printer.status_text}{jobs_label}{batch_label}"
+        self._printer_info.color = TEXT_SUB if printer.is_available else DANGER
+
+    def _on_refresh_printers(self, _):
+        current = self._printer_dropdown.value
+        self._load_printers(preferred=current)
+        try:
+            self.page.update()
+        except Exception:
+            pass
+        _snack(self.page, "Lista de impresoras actualizada.")
+
+    def _print_output_batch(self, output_paths: list[str]) -> tuple[bool, str, str]:
+        if not output_paths:
+            return False, "Todavia no hay PDFs unidos para imprimir.", WARNING
+
+        printer_name = self._printer_dropdown.value
+        success_count = 0
+        pdf_failures = 0
+        printer_failures = 0
+        unique_paths = []
+        seen: set[str] = set()
+        for raw in output_paths:
+            resolved = str(Path(raw).resolve())
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            unique_paths.append(resolved)
+
+        for raw in unique_paths:
+            pdf_path = Path(raw)
+            try:
+                result = print_pdf(pdf_path, printer_name=printer_name)
+                self._qlog(f"🖨️ {result.message} ({pdf_path.name}, {result.pages} pagina(s), metodo={result.method})")
+                success_count += 1
+            except PdfPrintError as exc:
+                if exc.code.startswith("pdf_"):
+                    pdf_failures += 1
+                    self._qlog(f"❌ Error de PDF al imprimir '{pdf_path.name}': {exc.detail}")
+                    continue
+
+                printer_failures += 1
+                self._qlog(f"❌ Error de impresora al imprimir '{pdf_path.name}': {exc.detail}")
+                if exc.code in {"no_printers", "printer_missing", "printer_unavailable", "no_default_printer"}:
+                    return False, exc.message, WARNING
+
+        total = len(unique_paths)
+        if success_count == total:
+            label = "PDF" if total == 1 else "PDFs"
+            return True, f"Se enviaron {total} {label} unidos a impresion.", SUCCESS
+        if success_count > 0:
+            parts = [f"Se imprimieron {success_count} de {total} PDFs unidos."]
+            if pdf_failures:
+                parts.append(f"{pdf_failures} fallo(s) por PDF.")
+            if printer_failures:
+                parts.append(f"{printer_failures} fallo(s) por impresora.")
+            parts.append("Revisa el registro.")
+            return False, " ".join(parts), WARNING
+
+        if pdf_failures:
+            return False, "No se pudo imprimir ningun PDF unido porque hay archivos dañados o no legibles.", DANGER
+        return False, "No se pudo imprimir ninguno de los PDFs unidos. Revisa el registro.", WARNING
 
     def _sync_ui_state(self):
         # update status text with file count
@@ -1954,6 +2295,8 @@ class UnificadorApp:
     def _run_merge(self, mode: str, manual_out: str | None):
         ok = fail = 0
         last_output: str | None = None
+        generated_outputs: list[str] = []
+        print_notice: tuple[str, str] | None = None
 
         try:
             if mode == "Ingresos":
@@ -1964,6 +2307,7 @@ class UnificadorApp:
                     result = merge_for_main_folder(folder, out_dir, self._qlog, overwrite=True)
                     if result:
                         ok += 1; last_output = result
+                        generated_outputs.append(str(result))
                     else:
                         fail += 1
 
@@ -1983,6 +2327,7 @@ class UnificadorApp:
                 fail = int(errors)
                 if outputs:
                     last_output = str(outputs[-1])
+                    generated_outputs.extend(str(p) for p in outputs)
 
             elif mode == "Manual":
                 from Src.Model.manual_merge import ManualMergeItem, detect_kind, run_manual_merge
@@ -2018,6 +2363,7 @@ class UnificadorApp:
                     )
                     if output:
                         ok += 1; last_output = str(output)
+                        generated_outputs.append(str(output))
                     total_errors += int(errors or 0)
                 fail = total_errors
 
@@ -2026,6 +2372,14 @@ class UnificadorApp:
             fail += 1
 
         self._qlog(f"\nResumen: {ok} OK, {fail} con errores.")
+
+        if generated_outputs:
+            self._last_output_paths = [str(Path(p).resolve()) for p in generated_outputs]
+            if self._print_after_merge.value:
+                printed, message, color = self._print_output_batch(self._last_output_paths)
+                print_notice = (message, color)
+                if not printed:
+                    self._qlog("ℹ️ Los PDFs unidos se generaron, pero la impresion por lote no se completo.")
 
         if last_output:
             try:
@@ -2047,7 +2401,10 @@ class UnificadorApp:
                 f"✅ {ok} OK" if fail == 0 else f"⚠ {ok} OK · {fail} errores"
             )
             self._status_text.color = "#FFFFFF"
+            self._update_print_controls()
             self.page.update()
+            if print_notice:
+                _snack(self.page, print_notice[0], color=print_notice[1])
 
         # Schedule on main thread via run_task or direct call
         try:
@@ -2076,8 +2433,37 @@ class UnificadorApp:
 #  Flet entry-point
 # ---------------------------------------------------------------------------
 
+class AppBootstrap:
+    def __init__(self, page: ft.Page):
+        self.page = page
+        self._start()
+
+    def _start(self):
+        status = load_installed_license()
+        if status.valid:
+            self._launch_main(status)
+            return
+        self._launch_gate(status)
+
+    def _launch_gate(self, status):
+        try:
+            self.page.controls.clear()
+            self.page.overlay.clear()
+        except Exception:
+            pass
+        LicenseGate(self.page, self._launch_main, status).show()
+
+    def _launch_main(self, status):
+        try:
+            self.page.controls.clear()
+            self.page.overlay.clear()
+        except Exception:
+            pass
+        UnificadorApp(self.page, license_status=status)
+
+
 def main(page: ft.Page):
-    UnificadorApp(page)
+    AppBootstrap(page)
 
 
 def run_app():

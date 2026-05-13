@@ -25,6 +25,7 @@ Desktop.ini
 # --- Build / packaging (PyInstaller) ---
 /build/
 /dist/
+/release/
 *.spec.user
 
 # PyInstaller work dirs used in this repo
@@ -41,6 +42,10 @@ pdf_unido.pdf
 
 # Temporary Office files (Excel/Word)
 ~$*
+
+# Local signing keys and generated licenses
+.secrets/
+*.license
 
 # --- Cache folders you might see ---
 .pytest_cache/

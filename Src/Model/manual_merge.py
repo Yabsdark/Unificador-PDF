@@ -2,6 +2,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import os
+import shutil
+import subprocess
 from typing import Iterable
 
 try:
@@ -13,12 +16,13 @@ except Exception:  # noqa: BLE001
 @dataclass(slots=True)
 class ManualMergeItem:
     path: Path
-    kind: str  # 'pdf' | 'excel' | 'word'
+    kind: str  # 'pdf' | 'excel' | 'word' | 'xml'
     sheet_names: list[str]
 
 
 _EXCEL_EXTS = {'.xlsx', '.xlsm', '.xls'}
 _WORD_EXTS = {'.docx', '.doc'}
+_XML_EXTS = {'.xml'}
 
 
 def detect_kind(path: Path) -> str:
@@ -29,7 +33,80 @@ def detect_kind(path: Path) -> str:
         return 'excel'
     if ext in _WORD_EXTS:
         return 'word'
+    if ext in _XML_EXTS:
+        return 'xml'
     return 'unknown'
+
+
+def _find_headless_browser() -> str | None:
+    candidates = [
+        "msedge",
+        "msedge.exe",
+        "chrome",
+        "chrome.exe",
+        "google-chrome",
+        "chromium",
+        "chromium-browser",
+    ]
+    for name in candidates:
+        found = shutil.which(name)
+        if found:
+            return found
+
+    roots = [
+        os.environ.get("ProgramFiles"),
+        os.environ.get("ProgramFiles(x86)"),
+        os.environ.get("LocalAppData"),
+    ]
+    known_paths = [
+        ("Microsoft", "Edge", "Application", "msedge.exe"),
+        ("Google", "Chrome", "Application", "chrome.exe"),
+        ("Chromium", "Application", "chrome.exe"),
+    ]
+    for root in roots:
+        if not root:
+            continue
+        for parts in known_paths:
+            browser_path = Path(root).joinpath(*parts)
+            if browser_path.exists():
+                return str(browser_path)
+    return None
+
+
+def export_xml_to_pdf(xml_path: Path, out_pdf: Path) -> None:
+    """Export XML to PDF using the browser's native print engine."""
+    browser = _find_headless_browser()
+    if not browser:
+        raise RuntimeError(
+            "No se encontro Microsoft Edge o Google Chrome para exportar XML a PDF."
+        )
+
+    out_pdf.parent.mkdir(parents=True, exist_ok=True)
+    url = xml_path.resolve().as_uri()
+    cmd = [
+        browser,
+        "--headless",
+        "--disable-gpu",
+        "--allow-file-access-from-files",
+        "--no-pdf-header-footer",
+        "--virtual-time-budget=5000",
+        f"--print-to-pdf={out_pdf}",
+        url,
+    ]
+    result = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        raise RuntimeError(
+            f"El navegador no pudo imprimir el XML a PDF. {detail or 'Sin detalle adicional.'}"
+        )
+    if not out_pdf.exists() or out_pdf.stat().st_size == 0:
+        raise RuntimeError("El navegador no genero el PDF del XML.")
 
 
 def export_excel_sheet_to_pdf(excel_path: Path, sheet_name: str, out_pdf: Path) -> None:
@@ -135,6 +212,21 @@ def merge_pdfs_in_order(input_pdfs: Iterable[Path], output_pdf: Path) -> None:
         writer.write(f)
 
 
+def _cleanup_temp_outputs(temp_dir: Path, temp_paths: Iterable[Path], log) -> None:
+    for p in temp_paths:
+        try:
+            if p.exists():
+                p.unlink()
+        except Exception as e:  # noqa: BLE001
+            log(f"⚠️ No se pudo borrar temporal {p.name}: {e}")
+
+    try:
+        if temp_dir.exists() and not any(temp_dir.iterdir()):
+            temp_dir.rmdir()
+    except Exception as e:  # noqa: BLE001
+        log(f"⚠️ No se pudo borrar carpeta temporal {temp_dir.name}: {e}")
+
+
 def run_manual_merge(
     items_in_order: list[ManualMergeItem],
     sheet_fallback: str,
@@ -146,46 +238,57 @@ def run_manual_merge(
     temp_dir.mkdir(parents=True, exist_ok=True)
 
     pdfs_to_merge: list[Path] = []
+    created_temp_paths: list[Path] = []
     errors = 0
 
-    for item in items_in_order:
-        kind = item.kind
-        p = item.path
-        if not p.exists():
-            log(f"❌ No existe: {p}")
-            errors += 1
-            continue
+    try:
+        for item in items_in_order:
+            kind = item.kind
+            p = item.path
+            if not p.exists():
+                log(f"❌ No existe: {p}")
+                errors += 1
+                continue
+
+            try:
+                if kind == 'pdf':
+                    pdfs_to_merge.append(p)
+                elif kind == 'excel':
+                    sheets = [s.strip() for s in (item.sheet_names or []) if s.strip()]
+                    if not sheets:
+                        sheets = [sheet_fallback.strip()] if sheet_fallback.strip() else []
+                    if not sheets:
+                        raise RuntimeError('Excel sin hojas configuradas')
+
+                    for sheet in sheets:
+                        out_pdf = temp_dir / f"{p.stem}__{sheet}.pdf"
+                        export_excel_sheet_to_pdf(p, sheet, out_pdf)
+                        pdfs_to_merge.append(out_pdf)
+                        created_temp_paths.append(out_pdf)
+                elif kind == 'word':
+                    out_pdf = temp_dir / f"{p.stem}.pdf"
+                    export_word_to_pdf(p, out_pdf)
+                    pdfs_to_merge.append(out_pdf)
+                    created_temp_paths.append(out_pdf)
+                elif kind == 'xml':
+                    out_pdf = temp_dir / f"{p.stem}__xml.pdf"
+                    export_xml_to_pdf(p, out_pdf)
+                    pdfs_to_merge.append(out_pdf)
+                    created_temp_paths.append(out_pdf)
+                else:
+                    raise RuntimeError(f"Tipo no soportado: {p.suffix}")
+            except Exception as e:  # noqa: BLE001
+                log(f"❌ Error procesando {p.name}: {e}")
+                errors += 1
+
+        if not pdfs_to_merge:
+            return None, errors
 
         try:
-            if kind == 'pdf':
-                pdfs_to_merge.append(p)
-            elif kind == 'excel':
-                sheets = [s.strip() for s in (item.sheet_names or []) if s.strip()]
-                if not sheets:
-                    sheets = [sheet_fallback.strip()] if sheet_fallback.strip() else []
-                if not sheets:
-                    raise RuntimeError('Excel sin hojas configuradas')
-
-                for sheet in sheets:
-                    out_pdf = temp_dir / f"{p.stem}__{sheet}.pdf"
-                    export_excel_sheet_to_pdf(p, sheet, out_pdf)
-                    pdfs_to_merge.append(out_pdf)
-            elif kind == 'word':
-                out_pdf = temp_dir / f"{p.stem}.pdf"
-                export_word_to_pdf(p, out_pdf)
-                pdfs_to_merge.append(out_pdf)
-            else:
-                raise RuntimeError(f"Tipo no soportado: {p.suffix}")
+            merge_pdfs_in_order(pdfs_to_merge, output_pdf)
+            return output_pdf, errors
         except Exception as e:  # noqa: BLE001
-            log(f"❌ Error procesando {p.name}: {e}")
-            errors += 1
-
-    if not pdfs_to_merge:
-        return None, errors
-
-    try:
-        merge_pdfs_in_order(pdfs_to_merge, output_pdf)
-        return output_pdf, errors
-    except Exception as e:  # noqa: BLE001
-        log(f"❌ Error uniendo PDF final: {e}")
-        return None, errors + 1
+            log(f"❌ Error uniendo PDF final: {e}")
+            return None, errors + 1
+    finally:
+        _cleanup_temp_outputs(temp_dir, created_temp_paths, log)

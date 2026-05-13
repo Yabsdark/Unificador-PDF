@@ -1,5 +1,6 @@
 # -*- mode: python ; coding: utf-8 -*-
 
+import os
 from PyInstaller.utils.hooks import collect_submodules, collect_data_files, collect_all
 
 block_cipher = None
@@ -8,7 +9,8 @@ hiddenimports = []
 hiddenimports += collect_submodules('ttkbootstrap')
 hiddenimports += collect_submodules('pypdf')
 hiddenimports += collect_submodules('PIL')
-hiddenimports += collect_submodules('flet')
+hiddenimports += collect_submodules('flet', filter=lambda name: not name.startswith('flet.testing'))
+hiddenimports += collect_submodules('cryptography')
 hiddenimports += [
     'PIL._imagingtk',
     'PIL._tkinter_finder',
@@ -17,6 +19,8 @@ hiddenimports += [
 datas = []
 datas += collect_data_files('ttkbootstrap')
 datas += collect_data_files('flet')
+datas += collect_data_files('cryptography')
+datas += [(os.path.abspath('./vendor/SumatraPDF/SumatraPDF.exe'), 'vendor/SumatraPDF')]
 
 binaries = []
 
@@ -28,12 +32,17 @@ hiddenimports += fd_hiddenimports
 
 # pywin32 / COM automation (needed for Excel -> PDF export)
 hiddenimports += [
+    'win32api',
     'pythoncom',
     'pywintypes',
     'win32com',
     'win32com.client',
+    'win32print',
     'Src.Model.anexos_merge',
+    'Src.Model.license_guard',
     'Src.Model.manual_merge',
+    'Src.Model.pdf_print',
+    'Src.config.license_public',
 ]
 
 
@@ -46,7 +55,7 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    excludes=['flet.testing'],
     win_no_prefer_redirects=False,
     win_private_assemblies=False,
     cipher=block_cipher,

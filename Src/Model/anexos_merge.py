@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 import os
+import shutil
 from typing import Iterable, Literal
 
 try:
@@ -298,14 +299,20 @@ def run_anexos_merge(
         except Exception as e:  # noqa: BLE001
             job_had_error = True
             log(f"  ❌ Error uniendo PDFs: {e}")
+        finally:
+            for temp_pdf in exported_pdfs:
+                try:
+                    if temp_pdf.exists():
+                        temp_pdf.unlink()
+                except Exception as e:  # noqa: BLE001
+                    log(f"  ⚠️ No se pudo borrar temporal {temp_pdf.name}: {e}")
 
         if job_had_error:
             error_jobs += 1
 
-    # Best-effort cleanup of temp dir if empty
     try:
-        if temp_dir.exists() and not any(temp_dir.iterdir()):
-            temp_dir.rmdir()
+        if temp_dir.exists():
+            shutil.rmtree(temp_dir)
     except Exception:
         pass
 
