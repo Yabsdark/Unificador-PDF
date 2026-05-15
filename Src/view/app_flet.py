@@ -39,7 +39,7 @@ from Src.Model.license_guard import (
     install_license_token,
     load_installed_license,
 )
-from Src.Model.pdf_print import PdfPrintError, list_printers, print_pdf
+from Src.Model.pdf_print import PdfPrintError, list_printers, print_pdf, validate_pdf_for_print
 
 # ---------------------------------------------------------------------------
 # Palette & theme helpers
@@ -2181,9 +2181,26 @@ class UnificadorApp:
         for raw in unique_paths:
             pdf_path = Path(raw)
             try:
+                try:
+                    pages = validate_pdf_for_print(pdf_path)
+                except PdfPrintError as ve:
+                    pdf_failures += 1
+                    self._qlog(f"❌ PDF no listo para imprimir '{pdf_path.name}': {ve.message}")
+                    continue
+                size_mb = pdf_path.stat().st_size / (1024 * 1024)
+                self._qlog(
+                    f"📄 Listo para enviar a cola: {pdf_path.name} · {pages} pag. · {size_mb:.2f} MB"
+                )
                 result = print_pdf(pdf_path, printer_name=printer_name)
-                self._qlog(f"🖨️ {result.message} ({pdf_path.name}, {result.pages} pagina(s), metodo={result.method})")
+                self._qlog(
+                    f"🖨️ {result.message} ({pdf_path.name}, {result.pages} pag., metodo={result.method})"
+                )
                 success_count += 1
+            except subprocess.TimeoutExpired as exc:
+                printer_failures += 1
+                self._qlog(
+                    f"❌ Tiempo agotado al imprimir '{pdf_path.name}' (impresora o motor sin respuesta): {exc}"
+                )
             except PdfPrintError as exc:
                 if exc.code.startswith("pdf_"):
                     pdf_failures += 1
@@ -2196,21 +2213,53 @@ class UnificadorApp:
                     return False, exc.message, WARNING
 
         total = len(unique_paths)
+        queue_hint = " Revisa la cola de la impresora en Windows si no sale papel."
         if success_count == total:
             label = "PDF" if total == 1 else "PDFs"
-            return True, f"Se enviaron {total} {label} unidos a impresion.", SUCCESS
+            return (
+                True,
+                f"Se enviaron {total} {label} a la cola de impresion de Windows.{queue_hint}",
+                SUCCESS,
+            )
         if success_count > 0:
-            parts = [f"Se imprimieron {success_count} de {total} PDFs unidos."]
+            parts = [f"Se enviaron {success_count} de {total} PDF(s) a la cola de impresion."]
             if pdf_failures:
                 parts.append(f"{pdf_failures} fallo(s) por PDF.")
             if printer_failures:
                 parts.append(f"{printer_failures} fallo(s) por impresora.")
             parts.append("Revisa el registro.")
+            parts.append(queue_hint.strip())
             return False, " ".join(parts), WARNING
 
         if pdf_failures:
             return False, "No se pudo imprimir ningun PDF unido porque hay archivos dañados o no legibles.", DANGER
-        return False, "No se pudo imprimir ninguno de los PDFs unidos. Revisa el registro.", WARNING
+        return False, "No se pudo enviar ningun PDF a la cola de impresion. Revisa el registro.", WARNING
+
+    def _bg_print_after_merge(self, paths: list[str]) -> None:
+        """Imprime en segundo plano; no bloquea la restauracion de la UI tras unir."""
+        message = "Impresion enviada a la cola."
+        color = SUCCESS
+        try:
+            printed, message, color = self._print_output_batch(paths)
+            if not printed:
+                self._qlog(
+                    "ℹ️ Los PDFs unidos se generaron, pero la impresion por lote no se completo."
+                )
+        except Exception as exc:
+            message = f"Error inesperado al imprimir: {exc}"
+            color = DANGER
+            self._qlog(f"❌ {message}")
+
+        def _notify() -> None:
+            _snack(self.page, message, color=color)
+
+        try:
+            self.page.run_thread(_notify)
+        except Exception:
+            try:
+                _notify()
+            except Exception:
+                pass
 
     def _sync_ui_state(self):
         # update status text with file count
@@ -2296,7 +2345,7 @@ class UnificadorApp:
         ok = fail = 0
         last_output: str | None = None
         generated_outputs: list[str] = []
-        print_notice: tuple[str, str] | None = None
+        print_paths: list[str] | None = None
 
         try:
             if mode == "Ingresos":
@@ -2376,10 +2425,7 @@ class UnificadorApp:
         if generated_outputs:
             self._last_output_paths = [str(Path(p).resolve()) for p in generated_outputs]
             if self._print_after_merge.value:
-                printed, message, color = self._print_output_batch(self._last_output_paths)
-                print_notice = (message, color)
-                if not printed:
-                    self._qlog("ℹ️ Los PDFs unidos se generaron, pero la impresion por lote no se completo.")
+                print_paths = list(self._last_output_paths)
 
         if last_output:
             try:
@@ -2391,7 +2437,7 @@ class UnificadorApp:
             except Exception:
                 pass
 
-        # Restore UI in Flet's main thread
+        # Restaurar UI primero; la impresion puede tardar (Sumatra / cola de Windows).
         def _finish():
             self._running = False
             self._start_btn.disabled = False
@@ -2403,10 +2449,13 @@ class UnificadorApp:
             self._status_text.color = "#FFFFFF"
             self._update_print_controls()
             self.page.update()
-            if print_notice:
-                _snack(self.page, print_notice[0], color=print_notice[1])
+            if print_paths:
+                threading.Thread(
+                    target=self._bg_print_after_merge,
+                    args=(print_paths,),
+                    daemon=True,
+                ).start()
 
-        # Schedule on main thread via run_task or direct call
         try:
             self.page.run_thread(_finish)
         except Exception:

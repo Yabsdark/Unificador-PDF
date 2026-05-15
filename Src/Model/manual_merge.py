@@ -220,11 +220,17 @@ def _cleanup_temp_outputs(temp_dir: Path, temp_paths: Iterable[Path], log) -> No
         except Exception as e:  # noqa: BLE001
             log(f"⚠️ No se pudo borrar temporal {p.name}: {e}")
 
+    if not temp_dir.exists():
+        return
+
     try:
-        if temp_dir.exists() and not any(temp_dir.iterdir()):
-            temp_dir.rmdir()
+        shutil.rmtree(temp_dir, ignore_errors=False)
     except Exception as e:  # noqa: BLE001
-        log(f"⚠️ No se pudo borrar carpeta temporal {temp_dir.name}: {e}")
+        log(f"⚠️ No se pudo borrar carpeta temporal {temp_dir.name} (primer intento): {e}")
+        try:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+        except Exception as e2:  # noqa: BLE001
+            log(f"⚠️ No se pudo borrar carpeta temporal {temp_dir.name} (segundo intento): {e2}")
 
 
 def run_manual_merge(
