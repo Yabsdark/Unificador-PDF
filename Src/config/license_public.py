@@ -7,8 +7,8 @@ PRODUCT_NAME = "Unificador de PDFs"
 KEY_ALGORITHM = "ed25519"
 
 _PUBLIC_KEY_PARTS = [
-    "Au-kwAOxCcazLoi8E1Cr0dxJFYoXA+#&",
-    "&Q$M39Lp",
+    "v0tzrv%7rnc;=`oRe`k^5L_~sFQuvtn&",
+    "e$r$^j?j",
 ]
 
 

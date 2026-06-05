@@ -99,6 +99,17 @@ def _unique_output_path(out_dir: str, base: str) -> str:
             return c
         i += 1
 
+def _unique_xlsx_path(out_dir: str, base: str) -> str:
+    c = os.path.join(out_dir, f"{base}.xlsx")
+    if not os.path.exists(c):
+        return c
+    i = 1
+    while True:
+        c = os.path.join(out_dir, f"{base} ({i}).xlsx")
+        if not os.path.exists(c):
+            return c
+        i += 1
+
 def _safe_filename(s: str) -> str:
     bad = '<>:"/\\|?*'
     out = "".join("_" if (ord(c) < 32 or c in bad) else c for c in (s or "").strip())
@@ -163,6 +174,18 @@ def _section_title(text: str) -> ft.Text:
 
 def _section_hint(text: str) -> ft.Text:
     return ft.Text(text, size=12, color=TEXT_SUB)
+
+def _micro_hint(text: str) -> ft.Text:
+    return ft.Text(text, size=10, color="#9E9E9E")
+
+def _split_mode_option(value: str, label: str, hint: str) -> ft.Column:
+    return ft.Column([
+        ft.Radio(value=value, label=label),
+        ft.Container(
+            content=_micro_hint(hint),
+            padding=ft.Padding.only(left=36, bottom=4),
+        ),
+    ], spacing=0, tight=True)
 
 def _card(*controls, padding: int = 16) -> ft.Container:
     return ft.Container(
@@ -317,9 +340,13 @@ class Picker:
             callback(Picker._DirResult(path))
         self.page.run_task(_task)
 
-    def save_file(self, callback: Callable, file_name: str = "output.pdf") -> None:
+    def save_file(self, callback: Callable, file_name: str = "output.pdf",
+                  allowed_extensions: list[str] | None = None) -> None:
+        exts = allowed_extensions or ["pdf"]
         async def _task():
-            path = await self._save_picker.save_file(file_name=file_name, allowed_extensions=["pdf"])
+            path = await self._save_picker.save_file(
+                file_name=file_name, allowed_extensions=exts,
+            )
             callback(Picker._DirResult(path))
         self.page.run_task(_task)
 
@@ -791,11 +818,13 @@ KIND_COLORS = {
 
 class ManualTab:
     def __init__(self, page: ft.Page, picker: Picker, log_fn: Callable,
-                 on_change: Callable[[], None] | None = None):
+                 on_change: Callable[[], None] | None = None,
+                 on_pdf_to_excel: Callable[[], None] | None = None):
         self.page = page
         self.picker = picker
         self.log = log_fn
         self.on_change = on_change
+        self.on_pdf_to_excel = on_pdf_to_excel
         self.items: list[dict] = []   # {path, kind, group, order, sheets, controls}
         self._group_counter = 1
         self._next_item_id = 1
@@ -897,6 +926,14 @@ class ManualTab:
                 ft.IconButton(ft.Icons.ARTICLE, icon_color=PRIMARY,
                               tooltip="Word primero", icon_size=20,
                               on_click=lambda _: self._sort_kind_first("word")),
+                ft.Container(width=1, height=28,
+                             bgcolor=CARD_BORDER, margin=ft.Margin(0, 0, 0, 0)),
+                _outline_btn(
+                    "PDF → Excel",
+                    self._on_pdf_to_excel_click,
+                    icon=ft.Icons.TABLE_VIEW,
+                    color=SUCCESS,
+                ),
                 ft.Container(expand=True),
                 _outline_btn("Limpiar", self._on_clear,
                              icon=ft.Icons.DELETE_SWEEP, color=DANGER),
@@ -1144,7 +1181,7 @@ class ManualTab:
         split_btn = ft.IconButton(
             ft.Icons.CALL_SPLIT,
             icon_color=PRIMARY if kind == "pdf" else "#CFD8DC",
-            tooltip="Separar todas las hojas" if kind == "pdf" else "Solo aplica para PDF",
+            tooltip="Dividir PDF (rangos o por hoja)" if kind == "pdf" else "Solo aplica para PDF",
             icon_size=18,
             disabled=kind != "pdf",
             on_click=lambda _, k=item_key: self._on_split_pdf(k),
@@ -1268,6 +1305,12 @@ class ManualTab:
     def _on_clear(self, _):
         self.items.clear()
         self._refresh_display()
+
+    def _on_pdf_to_excel_click(self, _):
+        if self.on_pdf_to_excel:
+            self.on_pdf_to_excel()
+        else:
+            _snack(self.page, "Conversión PDF → Excel no disponible.", color=WARNING)
 
     def _sort_kind_first(self, kind_first: str):
         groups: dict[int, list[dict]] = {}
@@ -1406,7 +1449,7 @@ class ManualTab:
         if it is None:
             return
         if it.get("kind") != "pdf":
-            _snack(self.page, "La separación solo aplica a archivos PDF.", color=WARNING)
+            _snack(self.page, "La división solo aplica a archivos PDF.", color=WARNING)
             return
 
         original_path = os.path.abspath(it["path"])
@@ -1414,18 +1457,293 @@ class ManualTab:
             _snack(self.page, "No se encontró el PDF en disco.", color=DANGER)
             return
 
-        def _after_confirm():
-            self._ask_group(lambda grp: self._split_pdf_to_group(item_key, grp))
+        self._show_split_pdf_dialog(item_key, original_path)
 
-        _confirm(
-            self.page,
-            "Separar PDF en hojas",
-            "Se separará el PDF en una lista de archivos, uno por hoja. "
-            "El PDF original se quitará de la lista actual. ¿Seguro que deseas continuar?",
-            on_yes=_after_confirm,
+    def _show_split_pdf_dialog(self, item_key: str, source_path: str):
+        from Src.Model.pdf_split import (
+            PageRange,
+            PdfSplitError,
+            build_summary_text,
+            get_pdf_page_count,
         )
 
-    def _split_pdf_to_group(self, item_key: str, group: int):
+        source_name = os.path.basename(source_path)
+        try:
+            total_pages = get_pdf_page_count(Path(source_path))
+        except PdfSplitError as exc:
+            _snack(self.page, str(exc), color=DANGER)
+            return
+
+        mode_holder = ["per_range"]
+        group_holder: list[str] = []
+        range_rows: list[dict] = []
+        summary_ctl = ft.Text("", size=12, color=TEXT_SUB)
+        ranges_col = ft.Column(spacing=6)
+        add_range_btn = ft.Button(
+            content="+ Agregar rango",
+            icon=ft.Icons.ADD,
+            bgcolor="transparent",
+            style=ft.ButtonStyle(
+                color=PRIMARY,
+                side=ft.BorderSide(width=1, color=PRIMARY),
+                shape=ft.RoundedRectangleBorder(radius=8),
+            ),
+        )
+        full_range_btn = _outline_btn(
+            "Rango completo (1–N)",
+            lambda _: None,
+            icon=ft.Icons.SELECT_ALL,
+        )
+        ranges_section = ft.Container(
+            content=ft.Column([
+                ft.Text("Rangos de páginas", size=13, weight=ft.FontWeight.W_600, color=TEXT_MAIN),
+                _micro_hint(
+                    "Indica inicio y fin de cada bloque. Ej.: Inicio 1, Fin 7 y otra fila 8-11. "
+                    "Las páginas que no entren en ningún rango no se exportan."
+                ),
+                ranges_col,
+                ft.Row([add_range_btn, full_range_btn], spacing=8, wrap=True),
+            ], spacing=8),
+            visible=True,
+        )
+
+        existing_groups = sorted({it["group"] for it in self.items})
+        new_grp = max(existing_groups, default=0) + 1
+        group_options = []
+        for g in existing_groups:
+            n = sum(1 for x in self.items if x["group"] == g)
+            group_options.append(ft.DropdownOption(
+                key=str(g),
+                text=f"Grupo {g}  —  {n} archivo{'s' if n != 1 else ''}",
+            ))
+        group_options.append(ft.DropdownOption(
+            key=str(new_grp),
+            text=f"Nuevo grupo  —  Grupo {new_grp}",
+        ))
+        group_holder.append(str(new_grp))
+        group_dd = ft.Dropdown(
+            hint_text="Selecciona grupo",
+            value=str(new_grp),
+            options=group_options,
+            width=400,
+            border_color=CARD_BORDER,
+            on_select=lambda e: group_holder.__setitem__(0, e.control.value or str(new_grp)),
+        )
+
+        def _parse_ranges() -> list[PageRange]:
+            out: list[PageRange] = []
+            for row in range_rows:
+                try:
+                    start = int((row["start"].value or "").strip())
+                    end = int((row["end"].value or "").strip())
+                except ValueError:
+                    raise PdfSplitError("Usa números válidos en inicio y fin de cada rango.")
+                out.append(PageRange(start, end))
+            return out
+
+        def _refresh_summary(_=None):
+            mode = mode_holder[0]
+            try:
+                if mode == "all_pages":
+                    text, err = build_summary_text(mode, [], total_pages)
+                else:
+                    text, err = build_summary_text(mode, _parse_ranges(), total_pages)
+            except PdfSplitError as exc:
+                text, err = "", str(exc)
+            if err:
+                summary_ctl.value = err
+                summary_ctl.color = DANGER
+            else:
+                summary_ctl.value = text
+                summary_ctl.color = TEXT_SUB
+            try:
+                self.page.update()
+            except Exception:
+                pass
+
+        def _remove_range_row(row_ui: ft.Control):
+            if len(range_rows) <= 1:
+                return
+            if row_ui in ranges_col.controls:
+                ranges_col.controls.remove(row_ui)
+            range_rows[:] = [r for r in range_rows if r["row"] is not row_ui]
+            _refresh_summary()
+
+        def _add_range_row(start: str = "1", end: str = "1"):
+            start_tf = ft.TextField(
+                label="Inicio",
+                value=start,
+                width=90,
+                dense=True,
+                keyboard_type=ft.KeyboardType.NUMBER,
+                border_color=CARD_BORDER,
+                on_change=_refresh_summary,
+            )
+            end_tf = ft.TextField(
+                label="Fin",
+                value=end,
+                width=90,
+                dense=True,
+                keyboard_type=ft.KeyboardType.NUMBER,
+                border_color=CARD_BORDER,
+                on_change=_refresh_summary,
+            )
+            row_ui = ft.Row([
+                start_tf,
+                end_tf,
+                ft.IconButton(
+                    ft.Icons.REMOVE_CIRCLE_OUTLINE,
+                    icon_color=DANGER,
+                    icon_size=18,
+                    tooltip="Quitar rango",
+                    on_click=lambda _, r=None: None,
+                ),
+            ], spacing=8)
+            rm_btn = row_ui.controls[2]
+            rm_btn.on_click = lambda _, ui=row_ui: _remove_range_row(ui)
+            range_rows.append({"start": start_tf, "end": end_tf, "row": row_ui})
+            ranges_col.controls.append(row_ui)
+            _refresh_summary()
+
+        def _on_mode_change(e: ft.ControlEvent):
+            mode_holder[0] = e.control.value or "per_range"
+            ranges_section.visible = mode_holder[0] != "all_pages"
+            _refresh_summary()
+
+        def _fill_full_range(_):
+            ranges_col.controls.clear()
+            range_rows.clear()
+            _add_range_row("1", str(total_pages))
+
+        add_range_btn.on_click = lambda _: _add_range_row()
+        full_range_btn.on_click = _fill_full_range
+
+        mode_radio = ft.RadioGroup(
+            value="per_range",
+            on_change=_on_mode_change,
+            content=ft.Column([
+                _split_mode_option(
+                    "all_pages",
+                    "Separar todas las hojas",
+                    "Ej.: PDF de 20 páginas → 20 archivos (uno por hoja: doc_hoja_001, doc_hoja_002…).",
+                ),
+                _split_mode_option(
+                    "per_range",
+                    "Un PDF por cada rango",
+                    "Ej.: rangos 1-7 y 8-11 → 2 archivos (uno con pág. 1-7 y otro con 8-11).",
+                ),
+                _split_mode_option(
+                    "per_page_in_ranges",
+                    "Un PDF por cada página (solo en los rangos)",
+                    "Ej.: rangos 1-7 y 8-11 → 11 archivos (7 + 4, cada página por separado).",
+                ),
+                _split_mode_option(
+                    "merge_ranges",
+                    "Unir todos los rangos en un solo PDF",
+                    "Ej.: 1-7 y 9-10 → 1 archivo con esas páginas; la 8 queda fuera si no la incluyes.",
+                ),
+            ], spacing=2),
+        )
+
+        _add_range_row("1", str(min(1, total_pages)))
+
+        def _cancel(_):
+            self.page.pop_dialog()
+
+        def _confirm(_):
+            mode = mode_holder[0]
+            try:
+                if mode != "all_pages":
+                    ranges = _parse_ranges()
+                    _, err = build_summary_text(mode, ranges, total_pages)
+                    if err:
+                        _snack(self.page, err, color=DANGER)
+                        return
+                else:
+                    ranges = []
+                    _, err = build_summary_text(mode, [], total_pages)
+                    if err:
+                        _snack(self.page, err, color=DANGER)
+                        return
+            except PdfSplitError as exc:
+                _snack(self.page, str(exc), color=DANGER)
+                return
+
+            try:
+                group = int(group_holder[0] or str(new_grp))
+            except ValueError:
+                group = new_grp
+
+            self.page.pop_dialog()
+            self._apply_split_pdf(item_key, group, mode, ranges)
+
+        header = ft.Row([
+            ft.Icon(ft.Icons.CALL_SPLIT, color=PRIMARY, size=22),
+            ft.Column([
+                ft.Text("Dividir PDF", size=16, weight=ft.FontWeight.BOLD, color=TEXT_MAIN),
+                ft.Text(source_name, size=12, color=TEXT_SUB,
+                        overflow=ft.TextOverflow.ELLIPSIS),
+            ], spacing=2, expand=True),
+            _chip_badge(f"Total: {total_pages} pág.", PRIMARY, "#EFF6FF"),
+        ], spacing=10)
+
+        dlg = ft.AlertDialog(
+            modal=True,
+            title=ft.Container(),
+            content=ft.Container(
+                content=ft.Column([
+                    header,
+                    ft.Divider(height=1, color=CARD_BORDER),
+                    ft.Text("Modo de separación", size=13, weight=ft.FontWeight.W_600, color=TEXT_MAIN),
+                    _micro_hint("Elige cómo quieres generar los PDFs a partir de este archivo."),
+                    mode_radio,
+                    ranges_section,
+                    ft.Text("Grupo destino", size=13, weight=ft.FontWeight.W_600, color=TEXT_MAIN),
+                    _micro_hint(
+                        "Los archivos nuevos se agregarán a este grupo en la lista. "
+                        "Puedes elegir uno existente o crear uno nuevo."
+                    ),
+                    group_dd,
+                    ft.Text("Vista previa del resultado", size=12, weight=ft.FontWeight.W_500, color=TEXT_SUB),
+                    ft.Container(
+                        content=summary_ctl,
+                        bgcolor="#F8FBFF",
+                        border=ft.Border.all(1, "#D8E8FA"),
+                        border_radius=8,
+                        padding=10,
+                    ),
+                    ft.Text(
+                        "El PDF original se quitará de la lista y se agregarán los archivos generados.",
+                        size=11,
+                        color=TEXT_SUB,
+                    ),
+                ], spacing=12, tight=True, scroll=ft.ScrollMode.AUTO),
+                width=520,
+                padding=ft.Padding.only(top=4),
+            ),
+            actions=[
+                ft.TextButton("Cancelar", on_click=_cancel),
+                ft.ElevatedButton(
+                    "Confirmar",
+                    bgcolor=PRIMARY,
+                    color="#FFFFFF",
+                    on_click=_confirm,
+                ),
+            ],
+            actions_alignment=ft.MainAxisAlignment.END,
+        )
+        _refresh_summary()
+        self.page.show_dialog(dlg)
+
+    def _apply_split_pdf(
+        self,
+        item_key: str,
+        group: int,
+        mode: str,
+        ranges: list,
+    ):
+        from Src.Model.pdf_split import PageRange, PdfSplitError, split_pdf
+
         it = self._find_item_by_key(item_key)
         if it is None:
             return
@@ -1434,32 +1752,22 @@ class ManualTab:
         source_name = os.path.basename(source_path)
 
         try:
-            try:
-                from pypdf import PdfReader, PdfWriter
-            except ImportError:
-                from PyPDF2 import PdfReader, PdfWriter
-
-            reader = PdfReader(source_path)
-            pages = len(reader.pages)
-            if pages == 0:
-                _snack(self.page, "El PDF no contiene hojas para separar.", color=WARNING)
-                return
-
             base_name = _safe_filename(Path(source_path).stem)
             stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
             split_dir = Path(tempfile.gettempdir()) / "unificador_pdf_split" / f"{base_name}_{stamp}"
-            split_dir.mkdir(parents=True, exist_ok=True)
+            typed_ranges = [
+                r if isinstance(r, PageRange) else PageRange(r.start, r.end)
+                for r in ranges
+            ]
+            outputs = split_pdf(
+                Path(source_path),
+                mode,  # type: ignore[arg-type]
+                typed_ranges,
+                split_dir,
+                base_name,
+            )
+            new_paths = [str(p) for p in outputs]
 
-            new_paths: list[str] = []
-            for i, page in enumerate(reader.pages, start=1):
-                writer = PdfWriter()
-                writer.add_page(page)
-                out_path = split_dir / f"{base_name}_hoja_{i:03d}.pdf"
-                with out_path.open("wb") as fh:
-                    writer.write(fh)
-                new_paths.append(str(out_path))
-
-            # Replace original row by new split files in selected group.
             self.items = [x for x in self.items if self._item_key(x) != item_key]
             max_order = max((x["order"] for x in self.items if x["group"] == group), default=0)
             for idx, p in enumerate(new_paths, start=1):
@@ -1474,12 +1782,15 @@ class ManualTab:
 
             self._normalize_orders()
             self._refresh_display()
-            _snack(self.page, f"PDF separado en {len(new_paths)} hoja(s).")
-            self.log(f"✅ '{source_name}' separado en {len(new_paths)} hoja(s).")
+            _snack(self.page, f"PDF dividido: {len(new_paths)} archivo(s) en grupo {group}.")
+            self.log(f"✅ '{source_name}' dividido en {len(new_paths)} archivo(s) (modo {mode}).")
 
+        except PdfSplitError as exc:
+            _snack(self.page, str(exc), color=DANGER)
+            self.log(f"❌ Error al dividir '{source_name}': {exc}")
         except Exception as exc:
-            _snack(self.page, f"No se pudo separar el PDF: {exc}", color=DANGER)
-            self.log(f"❌ Error al separar '{source_name}': {exc}")
+            _snack(self.page, f"No se pudo dividir el PDF: {exc}", color=DANGER)
+            self.log(f"❌ Error al dividir '{source_name}': {exc}")
 
     def _normalize_incoming_paths(self, raw_paths: list[str]) -> list[str]:
         unique: list[str] = []
@@ -1958,6 +2269,7 @@ class UnificadorApp:
         self._running = False
         self._polling_active = True
         self._poll_timer: threading.Timer | None = None
+        self._pending_pdf_excel_paths: list[str] = []
         self._setup_page()
         self._build_ui()
         self.page.on_disconnect = self._on_page_disconnect
@@ -1985,7 +2297,10 @@ class UnificadorApp:
 
     def _build_ui(self):
         self.picker    = Picker(self.page)
-        self._manual   = ManualTab(self.page, self.picker, self._qlog, self._sync_ui_state)
+        self._manual   = ManualTab(
+            self.page, self.picker, self._qlog, self._sync_ui_state,
+            on_pdf_to_excel=self._on_pdf_to_excel,
+        )
         self._log_panel = LogPanel(self.page)
         self._license_text = ft.Text(
             describe_installed_license(self.license_status),
@@ -2274,6 +2589,135 @@ class UnificadorApp:
         if hasattr(self.page, "controls") and self.page.controls:
             try:
                 self.page.update()
+            except Exception:
+                pass
+
+    # --- PDF → Excel --------------------------------------------------------
+
+    def _on_pdf_to_excel(self):
+        if self._running:
+            _snack(self.page, "Espera a que termine el proceso actual.", color=WARNING)
+            return
+        self.picker.pick_files(
+            self._after_pick_pdfs_for_excel,
+            allowed_extensions=["pdf"],
+            allow_multiple=True,
+        )
+
+    def _after_pick_pdfs_for_excel(self, e: ft.FilePickerResultEvent):
+        if not e.files:
+            return
+        paths = [f.path for f in e.files if f.path and f.path.lower().endswith(".pdf")]
+        if not paths:
+            _snack(self.page, "Selecciona al menos un archivo PDF.", color=WARNING)
+            return
+        self._pending_pdf_excel_paths = paths
+        if len(paths) == 1:
+            stem = Path(paths[0]).stem
+            self.picker.save_file(
+                self._after_pick_excel_output,
+                file_name=f"{stem}.xlsx",
+                allowed_extensions=["xlsx"],
+            )
+        else:
+            self.picker.pick_dir(self._after_pick_excel_output_dir)
+
+    def _after_pick_excel_output(self, e: ft.FilePickerResultEvent):
+        if not e.path or not self._pending_pdf_excel_paths:
+            self._pending_pdf_excel_paths = []
+            return
+        self._do_pdf_to_excel([self._pending_pdf_excel_paths[0]], e.path)
+        self._pending_pdf_excel_paths = []
+
+    def _after_pick_excel_output_dir(self, e: ft.FilePickerResultEvent):
+        if not e.path or not self._pending_pdf_excel_paths:
+            self._pending_pdf_excel_paths = []
+            return
+        out_dir = os.path.abspath(e.path)
+        outputs: list[tuple[str, str]] = []
+        for pdf in self._pending_pdf_excel_paths:
+            stem = _safe_filename(Path(pdf).stem) or "exportado"
+            out = _unique_xlsx_path(out_dir, stem)
+            outputs.append((pdf, out))
+        self._pending_pdf_excel_paths = []
+        self._do_pdf_to_excel_batch(outputs)
+
+    def _do_pdf_to_excel(self, pdf_paths: list[str], out_path: str):
+        self._do_pdf_to_excel_batch([(p, out_path) for p in pdf_paths])
+
+    def _do_pdf_to_excel_batch(self, jobs: list[tuple[str, str]]):
+        self._running = True
+        self._start_btn.disabled = True
+        self._progress.visible = True
+        self._progress.value = None
+        self._progress_ring.visible = True
+        n = len(jobs)
+        self._status_text.value = f"Convirtiendo PDF → Excel ({n})…"
+        self._status_text.color = "#FFFFFF"
+        self.page.update()
+
+        t = threading.Thread(target=self._run_pdf_to_excel, args=(jobs,), daemon=True)
+        t.start()
+
+    def _run_pdf_to_excel(self, jobs: list[tuple[str, str]]):
+        from Src.Model.pdf_to_excel import PdfToExcelError, convert_pdf_to_excel
+
+        ok = fail = 0
+        last_output: str | None = None
+
+        self._qlog(f"\n📊 Conversión PDF → Excel ({len(jobs)} archivo(s))…")
+
+        for pdf_path, out_path in jobs:
+            name = os.path.basename(pdf_path)
+            try:
+                convert_pdf_to_excel(
+                    Path(pdf_path),
+                    Path(out_path),
+                    log=self._qlog,
+                )
+                ok += 1
+                last_output = out_path
+            except PdfToExcelError as exc:
+                fail += 1
+                self._qlog(f"  ❌ {name}: {exc}")
+            except Exception as exc:
+                fail += 1
+                self._qlog(f"  ❌ {name}: {exc}")
+
+        self._qlog(f"\nResumen conversión: {ok} OK, {fail} con errores.")
+
+        if last_output:
+            try:
+                p = os.path.abspath(last_output)
+                if os.path.isfile(p):
+                    subprocess.Popen(["explorer", "/select,", p])
+                else:
+                    subprocess.Popen(["explorer", os.path.dirname(p)])
+            except Exception:
+                pass
+
+        def _finish():
+            self._running = False
+            self._start_btn.disabled = False
+            self._progress.value = 1
+            self._progress_ring.visible = False
+            if fail == 0:
+                self._status_text.value = f"✅ {ok} Excel generado(s)"
+                msg = f"{ok} archivo(s) convertido(s) a Excel."
+                color = SUCCESS
+            else:
+                self._status_text.value = f"⚠ {ok} OK · {fail} errores"
+                msg = f"{ok} convertido(s), {fail} con error(es). Revisa el registro."
+                color = WARNING if ok else DANGER
+            self._status_text.color = "#FFFFFF"
+            self.page.update()
+            _snack(self.page, msg, color=color)
+
+        try:
+            self.page.run_thread(_finish)
+        except Exception:
+            try:
+                _finish()
             except Exception:
                 pass
 

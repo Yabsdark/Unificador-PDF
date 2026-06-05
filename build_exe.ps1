@@ -16,6 +16,18 @@ if (-not (Test-Path $python)) {
 Push-Location $root
 try {
   & $python -m pip install -r (Join-Path $root 'requirements.txt')
+
+  # Flet 0.85+ needs flet-desktop; bundle the Windows client zip for offline EXE use.
+  $fletVer = & $python -c "import flet; print(flet.__version__)"
+  $appDir = Join-Path $root ".venv\Lib\site-packages\flet_desktop\app"
+  $zipPath = Join-Path $appDir "flet-windows.zip"
+  if (-not (Test-Path $zipPath)) {
+    New-Item -ItemType Directory -Force -Path $appDir | Out-Null
+    $url = "https://github.com/flet-dev/flet/releases/download/v$fletVer/flet-windows.zip"
+    Write-Host "Descargando runtime Flet ($fletVer)..."
+    Invoke-WebRequest -Uri $url -OutFile $zipPath
+  }
+
   Remove-Item -LiteralPath (Join-Path $root 'build') -Recurse -Force -ErrorAction SilentlyContinue
   Remove-Item -LiteralPath (Join-Path $root 'dist') -Recurse -Force -ErrorAction SilentlyContinue
 

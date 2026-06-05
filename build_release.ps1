@@ -56,8 +56,24 @@ try {
     throw "No se genero el instalador esperado: $setup"
   }
 
+  foreach ($path in @(
+      (Join-Path $root 'dist\UnificadorPDF.exe'),
+      $setup
+    )) {
+    if (Test-Path $path) {
+      Unblock-File -LiteralPath $path -ErrorAction SilentlyContinue
+    }
+  }
+
+  $hash = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash
+
   Write-Host "`nOK -> EXE portable: $root\dist\UnificadorPDF.exe" -ForegroundColor Green
   Write-Host "OK -> Instalador: $setup" -ForegroundColor Green
+  Write-Host "SHA256 instalador: $hash" -ForegroundColor Cyan
+  Write-Host ""
+  Write-Host "Si Windows bloquea al instalar: INSTALAR_SI_WINDOWS_BLOQUEA.md" -ForegroundColor Yellow
+  Write-Host "  SmartScreen: Mas informacion -> Ejecutar de todas formas" -ForegroundColor Yellow
+  Write-Host "  O ejecuta: .\scripts\unblock_setup.ps1" -ForegroundColor Yellow
 } finally {
   Pop-Location
 }

@@ -22,9 +22,23 @@ dist\UnificadorPDF.exe
 
 ### Instalador de Windows
 
+Generar (una vez compilado, el archivo queda en la carpeta `release` del proyecto):
+
 ```text
 release\UnificadorPDF-Setup.exe
 ```
+
+Ese instalador registra el programa en Windows y crea el desinstalador (`unins000.exe` + entrada en Configuración → Aplicaciones).
+
+Guia de compilacion, desinstalacion, SmartScreen y firma de codigo: [INSTALADOR_WINDOWS.md](INSTALADOR_WINDOWS.md)
+
+**Si Windows bloquea el instalador:** [INSTALAR_SI_WINDOWS_BLOQUEA.md](INSTALAR_SI_WINDOWS_BLOQUEA.md)
+
+## Desarrollo futuro
+
+Guia paso a paso para implementar herramientas PDF pendientes (comprimir, OCR, marcas de agua, tema oscuro, EULA, actualizaciones, etc.), escrita como instrucciones para IA:
+
+[ROADMAP_IMPLEMENTACION_IA.md](ROADMAP_IMPLEMENTACION_IA.md)
 
 ## Sistema de licencias
 

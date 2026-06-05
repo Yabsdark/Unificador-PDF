@@ -42,8 +42,15 @@ hiddenimports += [
     'Src.Model.license_guard',
     'Src.Model.manual_merge',
     'Src.Model.pdf_print',
+    'Src.Model.pdf_to_excel',
+    'Src.Model.pdf_split',
     'Src.config.license_public',
+    'flet_desktop',
+    'flet_desktop.version',
 ]
+hiddenimports += collect_submodules('pdfplumber')
+hiddenimports += collect_submodules('pdfminer')
+hiddenimports += collect_submodules('openpyxl')
 
 
 a = Analysis(
@@ -75,13 +82,14 @@ exe = EXE(
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
-    upx=True,
+    upx=False,
     upx_exclude=[],
     runtime_tmpdir=None,
     console=False,
     disable_windowed_traceback=False,
     argv_emulation=False,
     target_arch=None,
+    version=os.path.abspath('./version_info.txt'),
     codesign_identity=None,
     entitlements_file=None,
 )
