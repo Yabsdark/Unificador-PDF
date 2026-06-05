@@ -25,7 +25,7 @@ La carpeta `release\` no se sube a Git (está en `.gitignore`); se genera al com
 ## Instalar el programa
 
 1. Ejecuta `release\UnificadorPDF-Setup.exe`.
-2. Sigue el asistente (español).
+2. Sigue el asistente (español), incluyendo la pantalla de **aceptación de licencia (EULA)**.
 3. Por defecto se instala en:
    - `C:\Users\TU_USUARIO\AppData\Local\Programs\UnificadorPDF\`
    - o la ruta que elijas en el asistente.

@@ -4,6 +4,7 @@ Unificador de PDFs — interfaz Flet (Material Design 3, animaciones fluidas).
 from __future__ import annotations
 
 import os
+import platform
 import queue
 import re
 import hashlib
@@ -11,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import webbrowser
 from datetime import datetime
 from pathlib import Path
 from typing import Callable
@@ -40,30 +42,74 @@ from Src.Model.license_guard import (
     load_installed_license,
 )
 from Src.Model.pdf_print import PdfPrintError, list_printers, print_pdf, validate_pdf_for_print
+from Src.Model.app_config import AppSettings, load_settings, save_settings
+from Src.Model.update_checker import fetch_update_info, is_newer
+from Src.config.app_version import APP_VERSION, APP_VERSION_SHORT, PRODUCT_NAME, UPDATE_MANIFEST_URL
+from Src.view.pdf_tools_ui import PdfToolsDialogs
+from Src.view.welcome_screen import WelcomeScreen
+from Src.view.ui_theme import (
+    ACCENT,
+    DANGER,
+    FS_BODY,
+    FS_MICRO,
+    FS_SMALL,
+    FS_TITLE,
+    GROUP_COLORS,
+    ICON_COLOR,
+    PRIMARY,
+    SECONDARY,
+    SUCCESS,
+    WARNING,
+    get_palette,
+    init_from_settings,
+    scaled,
+    set_font_scale,
+    set_theme_mode,
+)
 
-# ---------------------------------------------------------------------------
-# Palette & theme helpers
-# ---------------------------------------------------------------------------
+# Alias mutables sincronizados con get_palette() — ver _sync_palette_aliases()
+SURFACE = "#FAFAFA"
+CARD_BG = "#FFFFFF"
+CARD_BORDER = "#E0E0E0"
+LOG_BG = "#F5F5F5"
+TEXT_MAIN = "#212121"
+TEXT_SUB = "#616161"
 
-PRIMARY    = "#1565C0"   # deep blue
-SECONDARY  = "#283593"
-ACCENT     = "#42A5F5"   # light blue
-SUCCESS    = "#2E7D32"
-WARNING    = "#E65100"
-DANGER     = "#C62828"
-SURFACE    = "#FAFAFA"
-CARD_BG    = "#FFFFFF"
-CARD_BORDER= "#E0E0E0"
-LOG_BG     = "#F5F5F5"
-TEXT_MAIN  = "#212121"
-TEXT_SUB   = "#616161"
-ICON_COLOR = "#1565C0"
-
-GROUP_COLORS = ["#1976D2","#C62828","#2E7D32","#F57F17","#6A1B9A",
-                "#00695C","#AD1457","#4527A0"]
 
 def _group_color(g: int) -> str:
     return GROUP_COLORS[(g - 1) % len(GROUP_COLORS)]
+
+
+def _sync_palette_aliases() -> None:
+    global SURFACE, CARD_BG, CARD_BORDER, LOG_BG, TEXT_MAIN, TEXT_SUB
+    p = get_palette()
+    SURFACE = p.surface
+    CARD_BG = p.card_bg
+    CARD_BORDER = p.card_border
+    LOG_BG = p.log_bg
+    TEXT_MAIN = p.text_main
+    TEXT_SUB = p.text_sub
+
+
+def _apply_theme_from_settings(page: ft.Page, settings: AppSettings) -> None:
+    init_from_settings(settings.theme_mode or "light", float(settings.font_scale or 1.0))
+    _sync_palette_aliases()
+    page.theme_mode = (
+        ft.ThemeMode.DARK if (settings.theme_mode or "light") == "dark" else ft.ThemeMode.LIGHT
+    )
+    page.bgcolor = get_palette().surface
+
+
+def _notify_task_done(
+    page: ft.Page,
+    title: str,
+    detail: str = "",
+    *,
+    success: bool = True,
+) -> None:
+    color = SUCCESS if success else (WARNING if "error" not in title.lower() else DANGER)
+    body = title if not detail else f"{title}\n{detail}"
+    _snack(page, body, color=color, duration=5000)
 
 # ---------------------------------------------------------------------------
 # Utility — natural sort
@@ -170,13 +216,13 @@ def _divider() -> ft.Divider:
     return ft.Divider(height=1, color="#E0E0E0")
 
 def _section_title(text: str) -> ft.Text:
-    return ft.Text(text, size=14, weight=ft.FontWeight.BOLD, color=TEXT_MAIN)
+    return ft.Text(text, size=scaled(FS_BODY), weight=ft.FontWeight.BOLD, color=TEXT_MAIN)
 
 def _section_hint(text: str) -> ft.Text:
-    return ft.Text(text, size=12, color=TEXT_SUB)
+    return ft.Text(text, size=scaled(FS_SMALL), color=TEXT_SUB)
 
 def _micro_hint(text: str) -> ft.Text:
-    return ft.Text(text, size=10, color="#9E9E9E")
+    return ft.Text(text, size=scaled(FS_MICRO), color=get_palette().text_muted)
 
 def _split_mode_option(value: str, label: str, hint: str) -> ft.Column:
     return ft.Column([
@@ -200,8 +246,8 @@ def _card(*controls, padding: int = 16) -> ft.Container:
 def _metric_card(label_ctl: ft.Text, value_ctl: ft.Text) -> ft.Container:
     return ft.Container(
         content=ft.Column([label_ctl, value_ctl], spacing=3, tight=True),
-        bgcolor="#F7FAFF",
-        border=ft.Border.all(1, "#D8E8FA"),
+        bgcolor=get_palette().metric_bg,
+        border=ft.Border.all(1, get_palette().metric_border),
         border_radius=14,
         padding=ft.Padding.symmetric(horizontal=14, vertical=12),
         width=180,
@@ -354,11 +400,11 @@ class Picker:
 # SnackBar helper
 # ---------------------------------------------------------------------------
 
-def _snack(page: ft.Page, msg: str, color: str = SUCCESS) -> None:
+def _snack(page: ft.Page, msg: str, color: str = SUCCESS, duration: int = 3500) -> None:
     page.show_dialog(ft.SnackBar(
-        content=ft.Text(msg, color="#FFFFFF"),
+        content=ft.Text(msg, color="#FFFFFF", size=scaled(FS_SMALL)),
         bgcolor=color,
-        duration=3000,
+        duration=duration,
         show_close_icon=True,
         open=True,
     ))
@@ -831,6 +877,15 @@ class ManualTab:
         self._excel_sheet_cache: dict[str, list[str]] = {}
         self._preview_image_cache: dict[str, str] = {}
         self._hover_hide_seq = 0
+        self._pdf_tool_running = False
+        self._pdf_tools = PdfToolsDialogs(
+            page=page,
+            picker=picker,
+            log=log_fn,
+            run_thread=self._run_pdf_tool_thread,
+            find_item=self._find_item_by_key,
+            copy_clipboard=_copy_text_to_clipboard,
+        )
         self._build()
 
     def _format_bytes(self, size: int) -> str:
@@ -846,6 +901,31 @@ class ManualTab:
     def _notify_changed(self):
         if self.on_change:
             self.on_change()
+
+    def _run_pdf_tool_thread(self, fn: Callable[[], None], label: str) -> None:
+        if self._pdf_tool_running:
+            _snack(self.page, "Ya hay una herramienta PDF en ejecución.", color=WARNING)
+            return
+        self._pdf_tool_running = True
+        self.log(f"⏳ {label}…")
+
+        def _worker():
+            try:
+                fn()
+            except Exception as exc:
+                self.log(f"❌ {label}: {exc}")
+                try:
+                    self.page.run_thread(lambda: _snack(self.page, str(exc), color=DANGER))
+                except Exception:
+                    pass
+            finally:
+                self._pdf_tool_running = False
+                try:
+                    self.page.update()
+                except Exception:
+                    pass
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _new_item_id(self) -> str:
         v = self._next_item_id
@@ -864,9 +944,10 @@ class ManualTab:
                 it["id"] = self._new_item_id()
 
     def _build(self):
+        p = get_palette()
         self._hover_preview_title = ft.Text(
             "Previsualizacion",
-            size=12,
+            size=scaled(FS_SMALL),
             weight=ft.FontWeight.W_600,
             color=TEXT_MAIN,
             max_lines=1,
@@ -880,16 +961,16 @@ class ManualTab:
                     content=self._hover_preview_image,
                     width=260,
                     height=320,
-                    bgcolor="#FAFAFA",
-                    border=ft.Border.all(1, "#E0E0E0"),
+                    bgcolor=p.hover_preview_bg,
+                    border=ft.Border.all(1, p.card_border),
                     border_radius=8,
                     padding=6,
                     alignment=ft.Alignment(0, 0),
                 ),
             ], spacing=8, tight=True),
             width=290,
-            bgcolor="#FFFFFF",
-            border=ft.Border.all(1, "#DDE3EA"),
+            bgcolor=p.card_bg,
+            border=ft.Border.all(1, p.card_border),
             border_radius=12,
             shadow=ft.BoxShadow(blur_radius=14, color="#22000000", offset=ft.Offset(0, 4)),
             padding=12,
@@ -907,8 +988,10 @@ class ManualTab:
         self._hover_preview_overlay = ft.Stack([self._hover_preview_panel], expand=True)
         self.page.overlay.append(self._hover_preview_overlay)
 
+        self._toolbar_label = ft.Text("Orden rápido:", size=scaled(FS_SMALL), color=TEXT_SUB)
+
         # ── Toolbar ──────────────────────────────────────────────────────
-        toolbar = ft.Container(
+        self._toolbar = ft.Container(
             content=ft.Row([
                 _primary_btn("Agregar archivos", self._on_add_files,
                              icon=ft.Icons.ADD_CIRCLE),
@@ -916,7 +999,7 @@ class ManualTab:
                              icon=ft.Icons.FOLDER_OPEN),
                 ft.Container(width=1, height=28,
                              bgcolor=CARD_BORDER, margin=ft.Margin(0, 0, 0, 0)),
-                ft.Text("Orden rápido:", size=12, color=TEXT_SUB),
+                self._toolbar_label,
                 ft.IconButton(ft.Icons.PICTURE_AS_PDF, icon_color=DANGER,
                               tooltip="PDF primero", icon_size=20,
                               on_click=lambda _: self._sort_kind_first("pdf")),
@@ -938,42 +1021,41 @@ class ManualTab:
                 _outline_btn("Limpiar", self._on_clear,
                              icon=ft.Icons.DELETE_SWEEP, color=DANGER),
             ], spacing=6, vertical_alignment=ft.CrossAxisAlignment.CENTER),
-            bgcolor="#F0F4FF",
+            bgcolor=p.toolbar_bg,
             border=ft.Border(bottom=ft.BorderSide(width=1, color=CARD_BORDER)),
             padding=ft.Padding.symmetric(horizontal=16, vertical=8),
         )
 
         # ── Column headers ───────────────────────────────────────────────
+        self._hdr_grp = ft.Text("Grupo", width=120, size=scaled(FS_SMALL), color=TEXT_SUB, weight=ft.FontWeight.W_600)
+        self._hdr_ord = ft.Text("#", width=46, size=scaled(FS_SMALL), color=TEXT_SUB, weight=ft.FontWeight.W_600)
+        self._hdr_typ = ft.Text("Tipo", width=60, size=scaled(FS_SMALL), color=TEXT_SUB, weight=ft.FontWeight.W_600)
+        self._hdr_file = ft.Text("Archivo", expand=True, size=scaled(FS_SMALL), color=TEXT_SUB, weight=ft.FontWeight.W_600)
+        self._hdr_sheet = ft.Text("Hoja(s)", width=195, size=scaled(FS_SMALL), color=TEXT_SUB, weight=ft.FontWeight.W_600)
+        self._hdr_act = ft.Text("Acciones", width=180, size=scaled(FS_SMALL), color=TEXT_SUB, weight=ft.FontWeight.W_600)
         self._list_header = ft.Container(
             content=ft.Row([
-                ft.Text("Grupo", width=120, size=11, color=TEXT_SUB,
-                        weight=ft.FontWeight.W_600),
-                ft.Text("#", width=46, size=11, color=TEXT_SUB,
-                        weight=ft.FontWeight.W_600),
-                ft.Text("Tipo", width=60, size=11, color=TEXT_SUB,
-                        weight=ft.FontWeight.W_600),
-                ft.Text("Archivo", expand=True, size=11, color=TEXT_SUB,
-                        weight=ft.FontWeight.W_600),
-                ft.Text("Hoja(s)", width=195, size=11, color=TEXT_SUB,
-                        weight=ft.FontWeight.W_600),
-                ft.Text("Acciones", width=124, size=11, color=TEXT_SUB,
-                    weight=ft.FontWeight.W_600),
+                self._hdr_grp, self._hdr_ord, self._hdr_typ, self._hdr_file, self._hdr_sheet, self._hdr_act,
             ], spacing=8),
-            bgcolor="#F5F7FA",
+            bgcolor=p.list_header_bg,
             border=ft.Border(bottom=ft.BorderSide(width=1, color=CARD_BORDER)),
             padding=ft.Padding.symmetric(horizontal=12, vertical=6),
             visible=False,
         )
 
         # ── Empty state ──────────────────────────────────────────────────
+        self._empty_icon = ft.Icon(ft.Icons.UPLOAD_FILE_OUTLINED, size=56, color=p.empty_icon)
+        self._empty_title = ft.Text(
+            "Arrastra archivos aquí o usa los botones de arriba",
+            size=scaled(FS_BODY), color=p.empty_text, weight=ft.FontWeight.W_500,
+        )
+        self._empty_sub = ft.Text(
+            "PDF · Word · Excel · XML — en cualquier combinación",
+            size=scaled(FS_SMALL), color=p.empty_sub,
+        )
         self._empty_hint = ft.Container(
             content=ft.Column([
-                ft.Icon(ft.Icons.UPLOAD_FILE_OUTLINED, size=56, color="#C5CAE9"),
-                ft.Text("Arrastra archivos aquí o usa los botones de arriba",
-                        size=14, color="#9E9E9E",
-                        weight=ft.FontWeight.W_500),
-                ft.Text("PDF · Word · Excel · XML — en cualquier combinación",
-                        size=12, color="#BDBDBD"),
+                self._empty_icon, self._empty_title, self._empty_sub,
             ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=8),
             alignment=ft.Alignment(0, 0),
             expand=True,
@@ -990,23 +1072,23 @@ class ManualTab:
             expand=True,
         )
 
-        # hint tip at the very bottom of the list area
+        self._tip_text = ft.Text(
+            "Mismo Grupo = mismo PDF final. Usa ↑↓ para cambiar el orden dentro del grupo.",
+            size=scaled(FS_SMALL), color=TEXT_SUB,
+        )
         self._tip = ft.Container(
             content=ft.Row([
                 ft.Icon(ft.Icons.INFO_OUTLINE, size=14, color=ACCENT),
-                ft.Text(
-                    "Mismo Grupo = mismo PDF final. Usa ↑↓ para cambiar el orden dentro del grupo.",
-                    size=11, color=TEXT_SUB,
-                ),
+                self._tip_text,
             ], spacing=6),
-            bgcolor="#EFF6FF",
-            border=ft.Border(top=ft.BorderSide(width=1, color="#BBDEFB")),
+            bgcolor=p.tip_bg,
+            border=ft.Border(top=ft.BorderSide(width=1, color=p.tip_border)),
             padding=ft.Padding.symmetric(horizontal=16, vertical=6),
             visible=False,
         )
 
         self.view = ft.Column([
-            toolbar,
+            self._toolbar,
             self._list_header,
             ft.Stack(
                 [self._empty_hint, self._list_body],
@@ -1016,6 +1098,31 @@ class ManualTab:
         ], spacing=0, expand=True)
 
     # --- helpers -------------------------------------------------------------
+
+    def refresh_visuals(self) -> None:
+        """Reaplica paleta y tamaño de fuente a contenedores estáticos."""
+        _sync_palette_aliases()
+        p = get_palette()
+        self._toolbar.bgcolor = p.toolbar_bg
+        self._list_header.bgcolor = p.list_header_bg
+        self._tip.bgcolor = p.tip_bg
+        self._tip.border = ft.Border(top=ft.BorderSide(width=1, color=p.tip_border))
+        self._hover_preview_panel.bgcolor = p.card_bg
+        self._hover_preview_title.color = TEXT_MAIN
+        self._hover_preview_title.size = scaled(FS_SMALL)
+        self._toolbar_label.size = scaled(FS_SMALL)
+        self._toolbar_label.color = TEXT_SUB
+        for hdr in (self._hdr_grp, self._hdr_ord, self._hdr_typ, self._hdr_file, self._hdr_sheet, self._hdr_act):
+            hdr.size = scaled(FS_SMALL)
+            hdr.color = TEXT_SUB
+        self._empty_icon.color = p.empty_icon
+        self._empty_title.size = scaled(FS_BODY)
+        self._empty_title.color = p.empty_text
+        self._empty_sub.size = scaled(FS_SMALL)
+        self._empty_sub.color = p.empty_sub
+        self._tip_text.size = scaled(FS_SMALL)
+        self._tip_text.color = TEXT_SUB
+        self._refresh_display()
 
     def _refresh_display(self):
         self._ensure_item_ids()
@@ -1036,6 +1143,8 @@ class ManualTab:
         self.page.update()
 
     def _build_row(self, it: dict) -> ft.Control:
+        p = get_palette()
+        dis = p.disabled_icon
         item_key = self._item_key(it)
         path  = it["path"]
         kind  = it["kind"]
@@ -1165,13 +1274,13 @@ class ManualTab:
             )
         else:
             sheet_cell = ft.Container(
-                content=ft.Text("—", color="#BDBDBD", size=12), width=188,
+                content=ft.Text("—", color=p.text_muted, size=scaled(FS_SMALL)), width=188,
             )
 
         # ── Actions ──────────────────────────────────────────────────────
         preview_btn = ft.IconButton(
             ft.Icons.VISIBILITY_OUTLINED,
-            icon_color=SECONDARY if kind == "pdf" else "#CFD8DC",
+            icon_color=SECONDARY if kind == "pdf" else dis,
             tooltip="Previsualizar (hover)" if kind == "pdf" else "Solo aplica para PDF",
             icon_size=18,
             disabled=kind != "pdf",
@@ -1180,11 +1289,60 @@ class ManualTab:
 
         split_btn = ft.IconButton(
             ft.Icons.CALL_SPLIT,
-            icon_color=PRIMARY if kind == "pdf" else "#CFD8DC",
+            icon_color=PRIMARY if kind == "pdf" else dis,
             tooltip="Dividir PDF (rangos o por hoja)" if kind == "pdf" else "Solo aplica para PDF",
             icon_size=18,
             disabled=kind != "pdf",
             on_click=lambda _, k=item_key: self._on_split_pdf(k),
+        )
+
+        pages_btn = ft.IconButton(
+            ft.Icons.FILTER_LIST,
+            icon_color=WARNING if (kind == "pdf" and it.get("page_ranges")) else (PRIMARY if kind == "pdf" else dis),
+            tooltip="Páginas a incluir al unir" if kind == "pdf" else "Solo aplica para PDF",
+            icon_size=18,
+            disabled=kind != "pdf",
+            on_click=lambda _, k=item_key: self._pdf_tools.show_page_ranges_dialog(
+                k, lambda raw, key=item_key: self._save_page_ranges(key, raw),
+            ),
+        )
+
+        tools_btn = ft.PopupMenuButton(
+            icon=ft.Icons.BUILD,
+            icon_color=PRIMARY if kind == "pdf" else dis,
+            tooltip="Herramientas PDF" if kind == "pdf" else "Solo aplica para PDF",
+            icon_size=18,
+            disabled=kind != "pdf",
+            items=[
+                ft.PopupMenuItem(
+                    content="Comprimir",
+                    on_click=lambda _, k=item_key: self._pdf_tools.show_compress_dialog(k),
+                ),
+                ft.PopupMenuItem(
+                    content="Rotar / eliminar páginas",
+                    on_click=lambda _, k=item_key: self._pdf_tools.show_rotate_delete_dialog(k),
+                ),
+                ft.PopupMenuItem(
+                    content="Marca de agua",
+                    on_click=lambda _, k=item_key: self._pdf_tools.show_watermark_dialog(k),
+                ),
+                ft.PopupMenuItem(
+                    content="Extraer texto",
+                    on_click=lambda _, k=item_key: self._pdf_tools.show_extract_text_dialog(k),
+                ),
+                ft.PopupMenuItem(
+                    content="Extraer imágenes",
+                    on_click=lambda _, k=item_key: self._pdf_tools.show_extract_images_dialog(k),
+                ),
+                ft.PopupMenuItem(
+                    content="Proteger con contraseña",
+                    on_click=lambda _, k=item_key: self._pdf_tools.show_protect_dialog(k),
+                ),
+                ft.PopupMenuItem(
+                    content="OCR (próximamente)",
+                    on_click=lambda _, k=item_key: self._pdf_tools.show_ocr_stub(k),
+                ),
+            ],
         )
 
         del_btn = ft.IconButton(
@@ -1194,8 +1352,8 @@ class ManualTab:
         )
 
         action_cell = ft.Container(
-            content=ft.Row([preview_btn, split_btn, del_btn], spacing=2, tight=True),
-            width=124,
+            content=ft.Row([preview_btn, split_btn, pages_btn, tools_btn, del_btn], spacing=0, tight=True),
+            width=180,
         )
 
         row = ft.Container(
@@ -1203,14 +1361,14 @@ class ManualTab:
                 grp_cell,
                 ord_field,
                 badge,
-                ft.Text(fname, expand=True, size=13,
+                ft.Text(fname, expand=True, size=scaled(FS_BODY),
                         overflow=ft.TextOverflow.ELLIPSIS, tooltip=path,
                         color=TEXT_MAIN),
                 sheet_cell,
                 action_cell,
             ], spacing=8, vertical_alignment=ft.CrossAxisAlignment.CENTER),
-            bgcolor=CARD_BG,
-            border=ft.Border(bottom=ft.BorderSide(width=1, color="#F0F0F0")),
+            bgcolor=p.card_bg,
+            border=ft.Border(bottom=ft.BorderSide(width=1, color=p.row_border)),
             padding=ft.Padding.symmetric(horizontal=8, vertical=4),
             animate=ft.Animation(120, ft.AnimationCurve.EASE_OUT),
         )
@@ -1443,6 +1601,13 @@ class ManualTab:
             self.page.update()
         except Exception:
             pass
+
+    def _save_page_ranges(self, item_key: str, raw: str) -> None:
+        it = self._find_item_by_key(item_key)
+        if it is None:
+            return
+        it["page_ranges"] = raw.strip() or None
+        self._refresh_display()
 
     def _on_split_pdf(self, item_key: str):
         it = self._find_item_by_key(item_key)
@@ -1782,7 +1947,11 @@ class ManualTab:
 
             self._normalize_orders()
             self._refresh_display()
-            _snack(self.page, f"PDF dividido: {len(new_paths)} archivo(s) en grupo {group}.")
+            _notify_task_done(
+                self.page,
+                "PDF dividido correctamente",
+                f"{len(new_paths)} archivo(s) en grupo {group}",
+            )
             self.log(f"✅ '{source_name}' dividido en {len(new_paths)} archivo(s) (modo {mode}).")
 
         except PdfSplitError as exc:
@@ -2041,41 +2210,63 @@ class ManualTab:
 # ===========================================================================
 
 class LogPanel:
-    def __init__(self, page: ft.Page):
+    def __init__(self, page: ft.Page, picker: Picker | None = None, license_status=None):
         self.page = page
+        self.picker = picker
+        self.license_status = license_status
         self._lines: list[str] = []
         self._expanded = False
-        self._text = ft.Text("", size=11, font_family="monospace",
-                             selectable=True, color="#37474F")
+        p = get_palette()
+        self._text = ft.Text("", size=scaled(FS_SMALL), font_family="monospace",
+                             selectable=True, color=p.text_main)
         self._body = ft.Container(
             content=ft.Column([self._text], scroll=ft.ScrollMode.AUTO),
-            bgcolor="#F8F9FA",
+            bgcolor=p.log_bg,
             padding=ft.Padding.symmetric(horizontal=12, vertical=8),
             height=140,
             visible=False,   # starts collapsed
         )
         self._toggle_icon = ft.Icon(ft.Icons.EXPAND_MORE, size=18, color=TEXT_SUB)
-        self._count_label = ft.Text("0 entradas", size=11, color=TEXT_SUB)
+        self._count_label = ft.Text("0 entradas", size=scaled(FS_SMALL), color=TEXT_SUB)
+        self._title_label = ft.Text(
+            "Registro de actividad", size=scaled(FS_SMALL),
+            weight=ft.FontWeight.W_500, color=TEXT_SUB,
+        )
 
-        toggle_row = ft.Container(
+        self._toggle_row = ft.Container(
             content=ft.Row([
                 ft.Icon(ft.Icons.TERMINAL_OUTLINED, size=15, color=TEXT_SUB),
-                ft.Text("Registro de actividad", size=12,
-                        weight=ft.FontWeight.W_500, color=TEXT_SUB),
+                self._title_label,
                 self._count_label,
                 ft.Container(expand=True),
-                ft.IconButton(ft.Icons.DELETE_SWEEP, icon_color="#BDBDBD",
+                ft.IconButton(ft.Icons.SAVE_ALT, icon_color=PRIMARY,
+                              tooltip="Exportar log", icon_size=16,
+                              on_click=self._export),
+                ft.IconButton(ft.Icons.DELETE_SWEEP, icon_color=p.text_muted,
                               tooltip="Limpiar", icon_size=16,
                               on_click=self._clear),
                 self._toggle_icon,
             ], spacing=6, vertical_alignment=ft.CrossAxisAlignment.CENTER),
-            bgcolor="#F5F5F5",
+            bgcolor=p.log_bar_bg,
             border=ft.Border(top=ft.BorderSide(width=1, color=CARD_BORDER)),
             padding=ft.Padding.symmetric(horizontal=12, vertical=6),
             on_click=self._toggle,
         )
 
-        self.view = ft.Column([toggle_row, self._body], spacing=0)
+        self.view = ft.Column([self._toggle_row, self._body], spacing=0)
+
+    def refresh_visuals(self) -> None:
+        p = get_palette()
+        self._text.size = scaled(FS_SMALL)
+        self._text.color = p.text_main
+        self._body.bgcolor = p.log_bg
+        self._toggle_row.bgcolor = p.log_bar_bg
+        self._toggle_row.border = ft.Border(top=ft.BorderSide(width=1, color=CARD_BORDER))
+        self._title_label.size = scaled(FS_SMALL)
+        self._title_label.color = TEXT_SUB
+        self._count_label.size = scaled(FS_SMALL)
+        self._count_label.color = TEXT_SUB
+        self._toggle_icon.color = TEXT_SUB
 
     def _toggle(self, _):
         self._expanded = not self._expanded
@@ -2096,7 +2287,9 @@ class LogPanel:
         self._text.value = "\n".join(self._lines)
         self._count_label.value = f"{len(self._lines)} entrada{'s' if len(self._lines) != 1 else ''}"
 
-    def _clear(self, _):
+    def _clear(self, e):
+        if getattr(e, "control", None):
+            pass
         self._lines.clear()
         self._text.value = ""
         self._count_label.value = "0 entradas"
@@ -2104,6 +2297,46 @@ class LogPanel:
             self.page.update()
         except Exception:
             pass
+
+    def _build_export_text(self) -> str:
+        lic = self.license_status
+        lic_line = "Sin licencia activa"
+        if lic and getattr(lic, "valid", False) and lic.claims:
+            lic_line = (
+                f"Válida — {lic.claims.licensee} — vence {lic.claims.expires_on.isoformat()}"
+            )
+        elif lic:
+            lic_line = lic.message
+        header = "\n".join([
+            f"{PRODUCT_NAME} v{APP_VERSION}",
+            f"Fecha exportación: {datetime.now().isoformat(timespec='seconds')}",
+            f"Sistema: {platform.system()} {platform.release()}",
+            f"ID equipo: {get_machine_request_code()}",
+            f"Licencia: {lic_line}",
+            "---",
+        ])
+        return header + "\n" + "\n".join(self._lines)
+
+    def _export(self, e):
+        e.control.focus()
+        if not self.picker:
+            _snack(self.page, "Exportación no disponible.", color=WARNING)
+            return
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        self.picker.save_file(
+            self._after_export_save,
+            file_name=f"unificador_log_{stamp}.txt",
+            allowed_extensions=["txt"],
+        )
+
+    def _after_export_save(self, e: ft.FilePickerResultEvent):
+        if not e.path:
+            return
+        try:
+            Path(e.path).write_text(self._build_export_text(), encoding="utf-8")
+            _snack(self.page, f"Log exportado: {e.path}")
+        except Exception as exc:
+            _snack(self.page, f"No se pudo exportar: {exc}", color=DANGER)
 
 
 # ===========================================================================
@@ -2136,12 +2369,12 @@ class LicenseGate:
     def _setup_page(self):
         p = self.page
         p.title = f"Activacion | {get_product_name()}"
-        p.theme_mode = ft.ThemeMode.LIGHT
+        _apply_theme_from_settings(p, load_settings())
         p.theme = ft.Theme(
             color_scheme_seed=PRIMARY,
             visual_density=ft.VisualDensity.STANDARD,
         )
-        p.bgcolor = SURFACE
+        p.bgcolor = get_palette().surface
         p.padding = 0
         p.window.width = 920
         p.window.height = 680
@@ -2263,6 +2496,7 @@ class UnificadorApp:
     def __init__(self, page: ft.Page, license_status=None):
         self.page = page
         self.license_status = license_status
+        self._settings = load_settings()
         self._last_output_paths: list[str] = []
         self._available_printers = []
         self._log_queue: queue.Queue = queue.Queue()
@@ -2274,13 +2508,14 @@ class UnificadorApp:
         self._build_ui()
         self.page.on_disconnect = self._on_page_disconnect
         self._poll_log()
+        threading.Thread(target=self._check_updates_background, daemon=True).start()
 
     # --- page config ---------------------------------------------------------
 
     def _setup_page(self):
         p = self.page
-        p.title = "Unificador de PDFs"
-        p.theme_mode = ft.ThemeMode.LIGHT
+        p.title = PRODUCT_NAME
+        _apply_theme_from_settings(p, self._settings)
         p.theme = ft.Theme(
             color_scheme_seed=PRIMARY,
             visual_density=ft.VisualDensity.STANDARD,
@@ -2301,11 +2536,14 @@ class UnificadorApp:
             self.page, self.picker, self._qlog, self._sync_ui_state,
             on_pdf_to_excel=self._on_pdf_to_excel,
         )
-        self._log_panel = LogPanel(self.page)
+        self._log_panel = LogPanel(self.page, picker=self.picker, license_status=self.license_status)
         self._license_text = ft.Text(
             describe_installed_license(self.license_status),
-            size=11,
+            size=FS_SMALL,
             color="rgba(255,255,255,0.78)",
+            overflow=ft.TextOverflow.ELLIPSIS,
+            max_lines=1,
+            no_wrap=False,
         )
 
         # ── Progress & status ─────────────────────────────────────────────
@@ -2317,7 +2555,7 @@ class UnificadorApp:
             width=18, height=18, stroke_width=2,
             color=PRIMARY, visible=False,
         )
-        self._status_text = ft.Text("Listo.", size=12, color=TEXT_SUB)
+        self._status_text = ft.Text("Listo.", size=FS_SMALL, color=TEXT_SUB)
         self._print_after_merge = ft.Checkbox(
             label="Imprimir PDFs unidos al terminar",
             value=False,
@@ -2332,7 +2570,7 @@ class UnificadorApp:
             border_color=CARD_BORDER,
             on_select=lambda _: self._update_print_controls(),
         )
-        self._printer_info = ft.Text("Cargando impresoras...", size=11, color=TEXT_SUB)
+        self._printer_info = ft.Text("Cargando impresoras...", size=scaled(FS_SMALL), color=TEXT_SUB)
         self._refresh_printers_btn = ft.IconButton(
             ft.Icons.REFRESH,
             icon_color=PRIMARY,
@@ -2354,13 +2592,42 @@ class UnificadorApp:
         )
 
         # ── Top app bar ──────────────────────────────────────────────────
+        self._theme_btn = ft.IconButton(
+            icon=ft.Icons.LIGHT_MODE if self._settings.theme_mode == "dark" else ft.Icons.DARK_MODE,
+            icon_color="rgba(255,255,255,0.85)",
+            tooltip="Tema claro/oscuro",
+            icon_size=20,
+            on_click=self._toggle_theme,
+        )
         appbar = ft.Container(
             content=ft.Row([
                 ft.Icon(ft.Icons.PICTURE_AS_PDF, color="#FFFFFF", size=24),
-                ft.Text("Unificador de PDFs", size=16,
+                ft.Text(PRODUCT_NAME, size=FS_TITLE,
                         weight=ft.FontWeight.BOLD, color="#FFFFFF"),
                 ft.Container(expand=True),
-                self._license_text,
+                ft.Container(
+                    content=ft.Text(
+                        f"v{APP_VERSION_SHORT}",
+                        size=FS_MICRO,
+                        color="rgba(255,255,255,0.6)",
+                    ),
+                    tooltip="Clic para texto normal (100%)",
+                    on_click=lambda _: self._set_font_scale(1.0),
+                ),
+                self._theme_btn,
+                ft.IconButton(ft.Icons.TEXT_INCREASE, icon_color="rgba(255,255,255,0.7)",
+                              tooltip="Texto grande", icon_size=18,
+                              on_click=lambda _: self._set_font_scale(1.1)),
+                ft.IconButton(ft.Icons.FORMAT_SIZE, icon_color="rgba(255,255,255,0.7)",
+                              tooltip="Texto normal (100%)", icon_size=18,
+                              on_click=lambda _: self._set_font_scale(1.0)),
+                ft.IconButton(ft.Icons.TEXT_DECREASE, icon_color="rgba(255,255,255,0.7)",
+                              tooltip="Texto pequeño", icon_size=18,
+                              on_click=lambda _: self._set_font_scale(0.9)),
+                ft.Container(
+                    content=self._license_text,
+                    width=200,
+                ),
                 self._progress_ring,
                 self._status_text,
                 self._start_btn,
@@ -2378,7 +2645,7 @@ class UnificadorApp:
             shadow=ft.BoxShadow(blur_radius=6, color="#22000000",
                                 offset=ft.Offset(0, 2)),
         )
-        print_bar = ft.Container(
+        self._print_bar = ft.Container(
             content=ft.Column([
                 ft.Row([
                     ft.Icon(ft.Icons.PRINT, size=18, color=PRIMARY),
@@ -2388,17 +2655,19 @@ class UnificadorApp:
                 ], spacing=10, vertical_alignment=ft.CrossAxisAlignment.CENTER, wrap=True),
                 self._printer_info,
             ], spacing=6),
-            bgcolor="#F8FBFF",
+            bgcolor=get_palette().print_bar_bg,
             border=ft.Border(bottom=ft.BorderSide(width=1, color=CARD_BORDER)),
             padding=ft.Padding.symmetric(horizontal=16, vertical=8),
         )
+        self._appbar = appbar
+        self._title_text = appbar.content.controls[1]
 
         # ── Main layout: appbar + list (expand) + thin log strip ─────────
         self.page.add(
             ft.Column([
                 appbar,
                 self._progress,
-                print_bar,
+                self._print_bar,
                 ft.Container(
                     content=self._manual.view,
                     expand=True,
@@ -2409,6 +2678,7 @@ class UnificadorApp:
 
         self._load_printers()
         self._log_panel.append("Listo. Agrega archivos y presiona 'Guardar y unir'.")
+        self._apply_visual_refresh()
 
     def _load_printers(self, preferred: str | None = None):
         selected = preferred or self._printer_dropdown.value
@@ -2566,7 +2836,13 @@ class UnificadorApp:
             self._qlog(f"❌ {message}")
 
         def _notify() -> None:
-            _snack(self.page, message, color=color)
+            ok = color == SUCCESS
+            _notify_task_done(
+                self.page,
+                "Impresión enviada a cola" if ok else "Impresión con problemas",
+                message,
+                success=ok,
+            )
 
         try:
             self.page.run_thread(_notify)
@@ -2575,6 +2851,99 @@ class UnificadorApp:
                 _notify()
             except Exception:
                 pass
+
+    def _apply_content_font_refresh(self) -> None:
+        """Escala solo el área de trabajo; el appbar mantiene tamaño fijo."""
+        self._printer_info.size = scaled(FS_SMALL)
+        self._manual.refresh_visuals()
+        self._log_panel.refresh_visuals()
+        self.page.update()
+
+    def _apply_visual_refresh(self) -> None:
+        _apply_theme_from_settings(self.page, self._settings)
+        self.page.bgcolor = get_palette().surface
+        self._print_bar.bgcolor = get_palette().print_bar_bg
+        self._print_bar.border = ft.Border(bottom=ft.BorderSide(width=1, color=CARD_BORDER))
+        self._manual.refresh_visuals()
+        self._log_panel.refresh_visuals()
+        self.page.update()
+
+    def _toggle_theme(self, _):
+        dark = (self._settings.theme_mode or "light") == "dark"
+        self._settings.theme_mode = "light" if dark else "dark"
+        save_settings(self._settings)
+        self._theme_btn.icon = (
+            ft.Icons.LIGHT_MODE if self._settings.theme_mode == "dark" else ft.Icons.DARK_MODE
+        )
+        self._apply_visual_refresh()
+        mode_label = "oscuro" if self._settings.theme_mode == "dark" else "claro"
+        _snack(self.page, f"Tema {mode_label} activado.")
+
+    def _set_font_scale(self, scale: float):
+        self._settings.font_scale = scale
+        save_settings(self._settings)
+        set_font_scale(scale)
+        _sync_palette_aliases()
+        self._apply_content_font_refresh()
+        _snack(self.page, f"Tamaño de texto: {int(scale * 100)}%")
+
+    def _report_progress(self, current: int, total: int, label: str) -> None:
+        def _ui():
+            self._status_text.value = f"{current} de {total} — {label}"
+            self._status_text.color = "#FFFFFF"
+            self._progress.value = (current / total) if total > 0 else None
+            try:
+                self.page.update()
+            except Exception:
+                pass
+        try:
+            self.page.run_thread(_ui)
+        except Exception:
+            _ui()
+
+    def _check_updates_background(self) -> None:
+        if not (UPDATE_MANIFEST_URL or "").strip():
+            return
+        from datetime import timedelta
+        now = datetime.now()
+        last = self._settings.last_update_check
+        if last:
+            try:
+                prev = datetime.fromisoformat(last)
+                if now - prev < timedelta(hours=24):
+                    return
+            except ValueError:
+                pass
+        info = fetch_update_info(UPDATE_MANIFEST_URL)
+        self._settings.last_update_check = now.isoformat(timespec="seconds")
+        save_settings(self._settings)
+        if not info or not is_newer(info.version, APP_VERSION):
+            return
+
+        def _notify():
+            def _open(_):
+                if info.download_url:
+                    webbrowser.open(info.download_url)
+                self.page.pop_dialog()
+
+            dlg = ft.AlertDialog(
+                modal=True,
+                title=ft.Text("Actualización disponible"),
+                content=ft.Text(
+                    f"Versión {info.version} disponible.\n\n{info.notes or ''}".strip(),
+                    size=13,
+                ),
+                actions=[
+                    ft.TextButton(content="Cerrar", on_click=lambda _: self.page.pop_dialog()),
+                    ft.Button(content="Descargar", bgcolor=PRIMARY, color="#FFFFFF", on_click=_open),
+                ],
+            )
+            self.page.show_dialog(dlg)
+
+        try:
+            self.page.run_thread(_notify)
+        except Exception:
+            pass
 
     def _sync_ui_state(self):
         # update status text with file count
@@ -2666,9 +3035,11 @@ class UnificadorApp:
         last_output: str | None = None
 
         self._qlog(f"\n📊 Conversión PDF → Excel ({len(jobs)} archivo(s))…")
+        total = len(jobs)
 
-        for pdf_path, out_path in jobs:
+        for idx, (pdf_path, out_path) in enumerate(jobs, start=1):
             name = os.path.basename(pdf_path)
+            self._report_progress(idx, total, name)
             try:
                 convert_pdf_to_excel(
                     Path(pdf_path),
@@ -2703,15 +3074,18 @@ class UnificadorApp:
             self._progress_ring.visible = False
             if fail == 0:
                 self._status_text.value = f"✅ {ok} Excel generado(s)"
-                msg = f"{ok} archivo(s) convertido(s) a Excel."
-                color = SUCCESS
+                detail = os.path.basename(last_output) if last_output else f"{ok} archivo(s)"
+                _notify_task_done(self.page, "Conversión a Excel completada", detail, success=True)
             else:
                 self._status_text.value = f"⚠ {ok} OK · {fail} errores"
-                msg = f"{ok} convertido(s), {fail} con error(es). Revisa el registro."
-                color = WARNING if ok else DANGER
+                _notify_task_done(
+                    self.page,
+                    "Conversión a Excel con errores",
+                    f"{ok} OK, {fail} error(es). Revisa el registro.",
+                    success=False,
+                )
             self._status_text.color = "#FFFFFF"
             self.page.update()
-            _snack(self.page, msg, color=color)
 
         try:
             self.page.run_thread(_finish)
@@ -2824,6 +3198,7 @@ class UnificadorApp:
 
             elif mode == "Manual":
                 from Src.Model.manual_merge import ManualMergeItem, detect_kind, run_manual_merge
+                from Src.Model.pdf_tools import get_page_count, parse_page_ranges
 
                 if not manual_out:
                     self._qlog("❌ Sin archivo de salida."); return
@@ -2839,21 +3214,39 @@ class UnificadorApp:
                     p = Path(it["path"])
                     kind = detect_kind(p)
                     sheets = it.get("sheets") or ["portada"]
+                    page_ranges = None
+                    raw_ranges = it.get("page_ranges")
+                    if raw_ranges and kind == "pdf":
+                        try:
+                            page_ranges = parse_page_ranges(str(raw_ranges), get_page_count(p))
+                        except Exception as exc:
+                            self._qlog(f"⚠️ Rangos inválidos en {p.name}: {exc}")
                     groups.setdefault(g, []).append(
-                        ManualMergeItem(path=p, kind=kind, sheet_names=sheets)
+                        ManualMergeItem(
+                            path=p, kind=kind, sheet_names=sheets, page_ranges=page_ranges,
+                        )
                     )
 
                 group_ids = sorted(groups)
                 total_errors = 0
+                total_items = sum(len(groups[g]) for g in group_ids)
+                done_items = 0
                 for g in group_ids:
                     if len(group_ids) == 1:
                         out_path = base_out
                     else:
                         out_path = out_dir / f"{base_stem}_{g}.pdf"
                     temp_dir = out_dir / f"_tmp_manual_{g}"
+                    group_items = groups[g]
+
+                    def _on_progress(step, total, label, base=done_items, gtotal=total_items):
+                        self._report_progress(base + step, gtotal, label)
+
                     output, errors = run_manual_merge(
-                        groups[g], "portada", out_path, temp_dir, self._qlog
+                        group_items, "portada", out_path, temp_dir, self._qlog,
+                        on_progress=_on_progress,
                     )
+                    done_items += len(group_items)
                     if output:
                         ok += 1; last_output = str(output)
                         generated_outputs.append(str(output))
@@ -2893,6 +3286,20 @@ class UnificadorApp:
             self._status_text.color = "#FFFFFF"
             self._update_print_controls()
             self.page.update()
+            if fail == 0 and last_output:
+                _notify_task_done(
+                    self.page,
+                    "PDF unido correctamente",
+                    os.path.basename(last_output),
+                    success=True,
+                )
+            elif fail > 0:
+                _notify_task_done(
+                    self.page,
+                    "Unión completada con errores",
+                    f"{ok} OK, {fail} error(es). Revisa el registro.",
+                    success=False,
+                )
             if print_paths:
                 threading.Thread(
                     target=self._bg_print_after_merge,
@@ -2947,6 +3354,13 @@ class AppBootstrap:
         LicenseGate(self.page, self._launch_main, status).show()
 
     def _launch_main(self, status):
+        settings = load_settings()
+        if not settings.skip_welcome:
+            WelcomeScreen(self.page, settings, lambda: self._open_app(status)).show()
+            return
+        self._open_app(status)
+
+    def _open_app(self, status):
         try:
             self.page.controls.clear()
             self.page.overlay.clear()

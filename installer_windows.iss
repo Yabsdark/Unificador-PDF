@@ -1,6 +1,6 @@
 #define MyAppName "Unificador de PDFs"
-#define MyAppVersion "2026.1.0.0"
-#define MyAppVersionShort "2026.1"
+#define MyAppVersion "2026.2.0.0"
+#define MyAppVersionShort "2026.2"
 #define MyAppPublisher "Yabsdark"
 #define MyAppExeName "UnificadorPDF.exe"
 #define MyAppURL "https://github.com"
@@ -38,6 +38,7 @@ UpdateUninstallLogAppName=yes
 UninstallDisplayName={#MyAppName}
 UninstallDisplayIcon={app}\{#MyAppExeName}
 MinVersion=10.0
+LicenseFile=installer\EULA.rtf
 ; Descomenta y configura SignTool si tienes certificado de firma de codigo (Authenticode):
 ; SignTool=signtool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /f "C:\ruta\certificado.pfx" /p "TU_PASSWORD" $f
 

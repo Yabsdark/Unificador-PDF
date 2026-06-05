@@ -5,7 +5,9 @@ from pathlib import Path
 import os
 import shutil
 import subprocess
-from typing import Iterable
+from typing import Callable, Iterable
+
+from Src.Model.pdf_split import PageRange
 
 try:
     from pypdf import PdfReader, PdfWriter
@@ -18,6 +20,7 @@ class ManualMergeItem:
     path: Path
     kind: str  # 'pdf' | 'excel' | 'word' | 'xml'
     sheet_names: list[str]
+    page_ranges: list[PageRange] | None = None
 
 
 _EXCEL_EXTS = {'.xlsx', '.xlsm', '.xls'}
@@ -239,6 +242,7 @@ def run_manual_merge(
     output_pdf: Path,
     temp_dir: Path,
     log,
+    on_progress: Callable[[int, int, str], None] | None = None,
 ) -> tuple[Path | None, int]:
     """Returns (output_path, error_count)."""
     temp_dir.mkdir(parents=True, exist_ok=True)
@@ -246,9 +250,14 @@ def run_manual_merge(
     pdfs_to_merge: list[Path] = []
     created_temp_paths: list[Path] = []
     errors = 0
+    total_steps = max(len(items_in_order), 1)
+    step = 0
 
     try:
         for item in items_in_order:
+            step += 1
+            if on_progress:
+                on_progress(step, total_steps, item.path.name)
             kind = item.kind
             p = item.path
             if not p.exists():
@@ -258,7 +267,14 @@ def run_manual_merge(
 
             try:
                 if kind == 'pdf':
-                    pdfs_to_merge.append(p)
+                    if item.page_ranges:
+                        from Src.Model.pdf_tools import extract_page_subset
+                        subset = temp_dir / f"{p.stem}__pages.pdf"
+                        extract_page_subset(p, subset, item.page_ranges)
+                        pdfs_to_merge.append(subset)
+                        created_temp_paths.append(subset)
+                    else:
+                        pdfs_to_merge.append(p)
                 elif kind == 'excel':
                     sheets = [s.strip() for s in (item.sheet_names or []) if s.strip()]
                     if not sheets:
