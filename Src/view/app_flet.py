@@ -874,6 +874,30 @@ KIND_COLORS = {
     "unknown": ("#616161", "#F5F5F5"),
 }
 
+DEFAULT_SLOT_KIND = "pdf"
+SLOT_KIND_ORDER = {"pdf": 0, "word": 1, "excel": 2}
+SLOT_KIND_TOOLTIPS = {
+    "pdf": "Unir este grupo como PDF",
+    "word": "Unir este grupo como Word",
+    "excel": "Unir este grupo como Excel",
+}
+SLOT_COL_WIDTH = 210
+ROW_COL_SPACING = 14
+SLOT_BTN_SIZE = 42
+SLOT_BTN_GAP = 12
+ACTION_COL_WIDTH = 248
+ACTION_BTN_SIZE = 40
+ACTION_BTN_GAP = 6
+SLOT_ACTION_GAP = 36
+
+
+def _manual_merge_sort_key(it: dict) -> tuple[int, int, int]:
+    return (
+        int(it.get("group") or 1),
+        SLOT_KIND_ORDER.get(str(it.get("slot_kind") or DEFAULT_SLOT_KIND), 99),
+        int(it.get("order") or 0),
+    )
+
 class ManualTab:
     def __init__(self, page: ft.Page, picker: Picker, log_fn: Callable,
                  on_change: Callable[[], None] | None = None,
@@ -885,7 +909,8 @@ class ManualTab:
         self.on_change = on_change
         self.on_pdf_to_excel = on_pdf_to_excel
         self.on_pdf_to_word = on_pdf_to_word
-        self.items: list[dict] = []   # {path, kind, group, order, sheets, controls}
+        self.items: list[dict] = []   # {path, kind, slot_kind, group, order, sheets, ...}
+        self._group_slot_kind: dict[int, str] = {1: DEFAULT_SLOT_KIND}
         self._group_counter = 1
         self._next_item_id = 1
         self._excel_sheet_cache: dict[str, list[str]] = {}
@@ -956,6 +981,44 @@ class ManualTab:
         for it in self.items:
             if not it.get("id"):
                 it["id"] = self._new_item_id()
+        self._sync_group_slot_kinds()
+
+    def _get_group_slot_kind(self, group: int) -> str:
+        return self._group_slot_kind.get(
+            group,
+            DEFAULT_SLOT_KIND,
+        )
+
+    def _sync_group_slot_kinds(self) -> None:
+        """Un formato por grupo: sincroniza dict ↔ items."""
+        groups = sorted({int(it.get("group") or 1) for it in self.items})
+        for g in groups:
+            if g not in self._group_slot_kind:
+                leader = next(
+                    (x for x in self.items if x["group"] == g),
+                    None,
+                )
+                self._group_slot_kind[g] = str(
+                    (leader or {}).get("slot_kind") or DEFAULT_SLOT_KIND
+                )
+        stale = [g for g in self._group_slot_kind if g not in groups]
+        for g in stale:
+            del self._group_slot_kind[g]
+        for it in self.items:
+            g = int(it.get("group") or 1)
+            it["slot_kind"] = self._get_group_slot_kind(g)
+
+    def _set_group_slot_kind(self, group: int, slot_kind: str, *, refresh: bool = True) -> None:
+        if slot_kind not in SLOT_KIND_ORDER:
+            return
+        if self._get_group_slot_kind(group) == slot_kind:
+            return
+        self._group_slot_kind[group] = slot_kind
+        for it in self.items:
+            if int(it.get("group") or 1) == group:
+                it["slot_kind"] = slot_kind
+        if refresh:
+            self._refresh_display()
 
     def _build(self):
         p = get_palette()
@@ -1015,13 +1078,13 @@ class ManualTab:
                              bgcolor=CARD_BORDER, margin=ft.Margin(0, 0, 0, 0)),
                 self._toolbar_label,
                 ft.IconButton(ft.Icons.PICTURE_AS_PDF, icon_color=DANGER,
-                              tooltip="PDF primero", icon_size=20,
+                              tooltip="Grupos: unir como PDF", icon_size=20,
                               on_click=lambda _: self._sort_kind_first("pdf")),
                 ft.IconButton(ft.Icons.TABLE_CHART, icon_color=SUCCESS,
-                              tooltip="Excel primero", icon_size=20,
+                              tooltip="Grupos: unir como Excel", icon_size=20,
                               on_click=lambda _: self._sort_kind_first("excel")),
                 ft.IconButton(ft.Icons.ARTICLE, icon_color=PRIMARY,
-                              tooltip="Word primero", icon_size=20,
+                              tooltip="Grupos: unir como Word", icon_size=20,
                               on_click=lambda _: self._sort_kind_first("word")),
                 ft.Container(width=1, height=28,
                              bgcolor=CARD_BORDER, margin=ft.Margin(0, 0, 0, 0)),
@@ -1051,12 +1114,15 @@ class ManualTab:
         self._hdr_ord = ft.Text("#", width=scaled(56), size=scaled(FS_SMALL), color=TEXT_SUB, weight=ft.FontWeight.W_600)
         self._hdr_typ = ft.Text("Tipo", width=60, size=scaled(FS_SMALL), color=TEXT_SUB, weight=ft.FontWeight.W_600)
         self._hdr_file = ft.Text("Archivo", expand=True, size=scaled(FS_SMALL), color=TEXT_SUB, weight=ft.FontWeight.W_600)
-        self._hdr_sheet = ft.Text("Hoja(s)", width=195, size=scaled(FS_SMALL), color=TEXT_SUB, weight=ft.FontWeight.W_600)
-        self._hdr_act = ft.Text("Acciones", width=180, size=scaled(FS_SMALL), color=TEXT_SUB, weight=ft.FontWeight.W_600)
+        self._hdr_sheet = ft.Text("Hoja(s)", width=200, size=scaled(FS_SMALL), color=TEXT_SUB, weight=ft.FontWeight.W_600)
+        self._hdr_slot = ft.Text("Unir como", width=SLOT_COL_WIDTH, size=scaled(FS_SMALL), color=TEXT_SUB, weight=ft.FontWeight.W_600)
+        self._hdr_slot_gap = ft.Container(width=SLOT_ACTION_GAP)
+        self._hdr_act = ft.Text("Acciones", width=ACTION_COL_WIDTH, size=scaled(FS_SMALL), color=TEXT_SUB, weight=ft.FontWeight.W_600)
         self._list_header = ft.Container(
             content=ft.Row([
-                self._hdr_grp, self._hdr_ord, self._hdr_typ, self._hdr_file, self._hdr_sheet, self._hdr_act,
-            ], spacing=8),
+                self._hdr_grp, self._hdr_ord, self._hdr_typ, self._hdr_file,
+                self._hdr_sheet, self._hdr_slot, self._hdr_slot_gap, self._hdr_act,
+            ], spacing=ROW_COL_SPACING),
             bgcolor=p.list_header_bg,
             border=ft.Border(bottom=ft.BorderSide(width=1, color=CARD_BORDER)),
             padding=ft.Padding.symmetric(horizontal=12, vertical=6),
@@ -1093,7 +1159,8 @@ class ManualTab:
         )
 
         self._tip_text = ft.Text(
-            "Mismo Grupo = mismo PDF final. Usa ↑↓ para cambiar el orden dentro del grupo.",
+            "Mismo Grupo = un solo PDF final y un solo formato. Los tres iconos aparecen en "
+            "cada archivo; al elegir uno se actualiza todo el grupo (otros grupos no cambian).",
             size=scaled(FS_SMALL), color=TEXT_SUB,
         )
         self._tip = ft.Container(
@@ -1132,7 +1199,10 @@ class ManualTab:
         self._hover_preview_title.size = scaled(FS_SMALL)
         self._toolbar_label.size = scaled(FS_SMALL)
         self._toolbar_label.color = TEXT_SUB
-        for hdr in (self._hdr_grp, self._hdr_ord, self._hdr_typ, self._hdr_file, self._hdr_sheet, self._hdr_act):
+        for hdr in (
+            self._hdr_grp, self._hdr_ord, self._hdr_typ, self._hdr_file,
+            self._hdr_sheet, self._hdr_slot, self._hdr_act,
+        ):
             hdr.size = scaled(FS_SMALL)
             hdr.color = TEXT_SUB
         self._empty_icon.color = p.empty_icon
@@ -1156,13 +1226,94 @@ class ManualTab:
         self._list_header.visible = has
         self._tip.visible         = has
 
+        prev_group: int | None = None
         for it in sorted_items:
-            self._rows_col.controls.append(self._build_row(it))
+            g = int(it.get("group") or 1)
+            self._rows_col.controls.append(
+                self._build_row(it, group_break=prev_group is not None and g != prev_group)
+            )
+            prev_group = g
 
         self._notify_changed()
         self.page.update()
 
-    def _build_row(self, it: dict) -> ft.Control:
+    def _set_slot_kind(self, item_key: str, slot_kind: str) -> None:
+        it = self._find_item_by_key(item_key)
+        if it is None:
+            return
+        self._set_group_slot_kind(int(it.get("group") or 1), slot_kind)
+
+    def _build_slot_kind_cell(
+        self,
+        item_key: str,
+        group: int,
+        slot_kind: str,
+        muted: str,
+    ) -> ft.Control:
+        icons = {
+            "pdf": (ft.Icons.PICTURE_AS_PDF, DANGER),
+            "word": (ft.Icons.ARTICLE, PRIMARY),
+            "excel": (ft.Icons.TABLE_CHART, SUCCESS),
+        }
+        buttons: list[ft.Control] = []
+        for sk in ("pdf", "word", "excel"):
+            icon, color = icons[sk]
+            selected = slot_kind == sk
+            _, sel_bg = KIND_COLORS.get(sk, KIND_COLORS["unknown"])
+            buttons.append(
+                ft.Container(
+                    content=ft.IconButton(
+                        icon,
+                        icon_color=color if selected else muted,
+                        icon_size=24 if selected else 20,
+                        tooltip=f"{SLOT_KIND_TOOLTIPS[sk]} · Grupo {group}",
+                        style=ft.ButtonStyle(
+                            padding=8,
+                            overlay_color=f"{color}22" if selected else None,
+                        ),
+                        on_click=lambda _, k=item_key, s=sk: self._set_slot_kind(k, s),
+                    ),
+                    width=SLOT_BTN_SIZE,
+                    height=SLOT_BTN_SIZE,
+                    alignment=ft.Alignment(0, 0),
+                    bgcolor=sel_bg if selected else None,
+                    border=ft.Border.all(2 if selected else 1, color if selected else CARD_BORDER),
+                    border_radius=10,
+                )
+            )
+        return ft.Container(
+            content=ft.Row(
+                buttons,
+                spacing=SLOT_BTN_GAP,
+                alignment=ft.MainAxisAlignment.CENTER,
+            ),
+            width=SLOT_COL_WIDTH,
+            padding=ft.Padding.symmetric(horizontal=10),
+            alignment=ft.Alignment(0, 0),
+            clip_behavior=ft.ClipBehavior.HARD_EDGE,
+        )
+
+    def _wrap_action_btn(self, btn: ft.Control) -> ft.Container:
+        return ft.Container(
+            content=btn,
+            width=ACTION_BTN_SIZE,
+            height=ACTION_BTN_SIZE,
+            alignment=ft.Alignment(0, 0),
+        )
+
+    def _build_actions_divider(self) -> ft.Control:
+        return ft.Container(
+            width=SLOT_ACTION_GAP,
+            content=ft.Container(
+                width=1,
+                height=ACTION_BTN_SIZE,
+                bgcolor=CARD_BORDER,
+                alignment=ft.Alignment(0, 0),
+            ),
+            alignment=ft.Alignment(0, 0),
+        )
+
+    def _build_row(self, it: dict, *, group_break: bool = False) -> ft.Control:
         p = get_palette()
         dis = p.disabled_icon
         item_key = self._item_key(it)
@@ -1170,6 +1321,7 @@ class ManualTab:
         kind  = it["kind"]
         group = it["group"]
         order = it["order"]
+        slot_kind = self._get_group_slot_kind(group)
 
         gc, gbg   = KIND_COLORS.get(kind, KIND_COLORS["unknown"])
         grp_color = _group_color(group)
@@ -1292,48 +1444,59 @@ class ManualTab:
             )
             sheet_cell = ft.Container(
                 content=ft.Column([sheet_col, add_row_btn], spacing=2),
-                width=188,
+                width=200,
+                padding=ft.Padding.only(right=8),
+                clip_behavior=ft.ClipBehavior.HARD_EDGE,
             )
         else:
             sheet_cell = ft.Container(
-                content=ft.Text("—", color=p.text_muted, size=scaled(FS_SMALL)), width=188,
+                content=ft.Text("—", color=p.text_muted, size=scaled(FS_SMALL)),
+                width=200,
+                padding=ft.Padding.only(right=8),
             )
 
+        slot_cell = self._build_slot_kind_cell(item_key, group, slot_kind, dis)
+
         # ── Actions ──────────────────────────────────────────────────────
-        preview_btn = ft.IconButton(
+        _act_style = ft.ButtonStyle(padding=8)
+
+        preview_btn = self._wrap_action_btn(ft.IconButton(
             ft.Icons.VISIBILITY_OUTLINED,
             icon_color=SECONDARY if kind == "pdf" else dis,
             tooltip="Previsualizar (hover)" if kind == "pdf" else "Solo aplica para PDF",
-            icon_size=18,
+            icon_size=20,
             disabled=kind != "pdf",
+            style=_act_style,
             on_hover=lambda e, k=item_key: self._on_preview_hover(e, k),
-        )
+        ))
 
-        split_btn = ft.IconButton(
+        split_btn = self._wrap_action_btn(ft.IconButton(
             ft.Icons.CALL_SPLIT,
             icon_color=PRIMARY if kind == "pdf" else dis,
             tooltip="Dividir PDF (rangos o por hoja)" if kind == "pdf" else "Solo aplica para PDF",
-            icon_size=18,
+            icon_size=20,
             disabled=kind != "pdf",
+            style=_act_style,
             on_click=lambda _, k=item_key: self._on_split_pdf(k),
-        )
+        ))
 
-        pages_btn = ft.IconButton(
+        pages_btn = self._wrap_action_btn(ft.IconButton(
             ft.Icons.FILTER_LIST,
             icon_color=WARNING if (kind == "pdf" and it.get("page_ranges")) else (PRIMARY if kind == "pdf" else dis),
             tooltip="Páginas a incluir al unir" if kind == "pdf" else "Solo aplica para PDF",
-            icon_size=18,
+            icon_size=20,
             disabled=kind != "pdf",
+            style=_act_style,
             on_click=lambda _, k=item_key: self._pdf_tools.show_page_ranges_dialog(
                 k, lambda raw, key=item_key: self._save_page_ranges(key, raw),
             ),
-        )
+        ))
 
-        tools_btn = ft.PopupMenuButton(
+        tools_btn = self._wrap_action_btn(ft.PopupMenuButton(
             icon=ft.Icons.BUILD,
             icon_color=PRIMARY if kind == "pdf" else dis,
             tooltip="Herramientas PDF" if kind == "pdf" else "Solo aplica para PDF",
-            icon_size=18,
+            icon_size=20,
             disabled=kind != "pdf",
             items=[
                 ft.PopupMenuItem(
@@ -1365,19 +1528,27 @@ class ManualTab:
                     on_click=lambda _, k=item_key: self._pdf_tools.show_ocr_dialog(k),
                 ),
             ],
-        )
+        ))
 
-        del_btn = ft.IconButton(
+        del_btn = self._wrap_action_btn(ft.IconButton(
             ft.Icons.DELETE_OUTLINE, icon_color="#BDBDBD",
-            tooltip="Quitar", icon_size=18,
+            tooltip="Quitar", icon_size=20,
+            style=_act_style,
             on_click=lambda _, k=item_key: self._remove_item(k),
-        )
+        ))
 
         action_cell = ft.Container(
-            content=ft.Row([preview_btn, split_btn, pages_btn, tools_btn, del_btn], spacing=0, tight=True),
-            width=180,
+            content=ft.Row(
+                [preview_btn, split_btn, pages_btn, tools_btn, del_btn],
+                spacing=ACTION_BTN_GAP,
+                alignment=ft.MainAxisAlignment.START,
+            ),
+            width=ACTION_COL_WIDTH,
         )
 
+        actions_divider = self._build_actions_divider()
+
+        row_border = p.row_border
         row = ft.Container(
             content=ft.Row([
                 grp_cell,
@@ -1387,11 +1558,16 @@ class ManualTab:
                         overflow=ft.TextOverflow.ELLIPSIS, tooltip=path,
                         color=TEXT_MAIN),
                 sheet_cell,
+                slot_cell,
+                actions_divider,
                 action_cell,
-            ], spacing=8, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+            ], spacing=ROW_COL_SPACING, vertical_alignment=ft.CrossAxisAlignment.CENTER),
             bgcolor=p.card_bg,
-            border=ft.Border(bottom=ft.BorderSide(width=1, color=p.row_border)),
-            padding=ft.Padding.symmetric(horizontal=8, vertical=4),
+            border=ft.Border(
+                top=ft.BorderSide(width=3 if group_break else 0, color=grp_color if group_break else row_border),
+                bottom=ft.BorderSide(width=1, color=row_border),
+            ),
+            padding=ft.Padding.symmetric(horizontal=12, vertical=8),
             animate=ft.Animation(120, ft.AnimationCurve.EASE_OUT),
         )
         return row
@@ -1447,7 +1623,10 @@ class ManualTab:
             return
         it["group"] = new_group
         it["order"] = 1
+        self._group_slot_kind.setdefault(new_group, DEFAULT_SLOT_KIND)
+        it["slot_kind"] = self._get_group_slot_kind(new_group)
         self._normalize_orders()
+        self._sync_group_slot_kinds()
         self._refresh_display()
 
     def _on_order_change(self, item_key: str, new_order: int):
@@ -1484,6 +1663,7 @@ class ManualTab:
 
     def _on_clear(self, _):
         self.items.clear()
+        self._group_slot_kind = {1: DEFAULT_SLOT_KIND}
         self._refresh_display()
 
     def _on_pdf_to_excel_click(self, _):
@@ -1499,14 +1679,20 @@ class ManualTab:
             _snack(self.page, "Conversión PDF → Word no disponible.", color=WARNING)
 
     def _sort_kind_first(self, kind_first: str):
-        groups: dict[int, list[dict]] = {}
-        for it in self.items:
-            groups.setdefault(it["group"], []).append(it)
-        for grp_items in groups.values():
-            grp_items.sort(key=lambda x: (0 if x["kind"] == kind_first else 1, x["order"]))
-            for i, it in enumerate(grp_items, 1):
-                it["order"] = i
-        self._refresh_display()
+        """Atajo: aplica formato a todos los grupos (usa los iconos por fila para un solo grupo)."""
+        changed = False
+        for g in sorted({int(it.get("group") or 1) for it in self.items}):
+            if self._get_group_slot_kind(g) != kind_first:
+                self._set_group_slot_kind(g, kind_first, refresh=False)
+                changed = True
+        if changed:
+            self._refresh_display()
+            _snack(
+                self.page,
+                f"Formato {kind_first.upper()} aplicado a todos los grupos. "
+                "Para un solo grupo, usa los iconos en cualquier fila de ese grupo.",
+                duration=4500,
+            )
 
     def _build_pdf_preview_excerpt(self, path: str) -> tuple[int | None, str]:
         try:
@@ -1963,11 +2149,13 @@ class ManualTab:
 
             self.items = [x for x in self.items if self._item_key(x) != item_key]
             max_order = max((x["order"] for x in self.items if x["group"] == group), default=0)
+            grp_slot = self._get_group_slot_kind(group)
             for idx, p in enumerate(new_paths, start=1):
                 self.items.append({
                     "id": self._new_item_id(),
                     "path": p,
                     "kind": "pdf",
+                    "slot_kind": grp_slot,
                     "group": group,
                     "order": max_order + idx,
                     "sheets": ["portada"],
@@ -2151,9 +2339,12 @@ class ManualTab:
             max_order = max(
                 (x["order"] for x in self.items if x["group"] == group), default=0
             ) + 1
+            grp_slot = self._get_group_slot_kind(group)
             self.items.append({
                 "id": self._new_item_id(),
-                "path": ap, "kind": kind, "group": group,
+                "path": ap, "kind": kind,
+                "slot_kind": grp_slot,
+                "group": group,
                 "order": max_order, "sheets": sheets,
             })
             if not allow_existing_duplicates:
@@ -3492,9 +3683,9 @@ class UnificadorApp:
                 out_dir = base_out.parent
                 base_stem = base_out.stem
 
-                # Build groups
+                # Build groups (orden: grupo → bloque PDF/Word/Excel → # dentro del bloque)
                 groups: dict[int, list[ManualMergeItem]] = {}
-                for it in sorted(self._manual.items, key=lambda x: (x["group"], x["order"])):
+                for it in sorted(self._manual.items, key=_manual_merge_sort_key):
                     g = it["group"]
                     p = Path(it["path"])
                     kind = detect_kind(p)
