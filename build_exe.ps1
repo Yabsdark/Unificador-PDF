@@ -28,6 +28,8 @@ try {
     Invoke-WebRequest -Uri $url -OutFile $zipPath
   }
 
+  & powershell -ExecutionPolicy Bypass -File (Join-Path $root 'scripts\fetch_ghostscript.ps1')
+
   Remove-Item -LiteralPath (Join-Path $root 'build') -Recurse -Force -ErrorAction SilentlyContinue
   Remove-Item -LiteralPath (Join-Path $root 'dist') -Recurse -Force -ErrorAction SilentlyContinue
 

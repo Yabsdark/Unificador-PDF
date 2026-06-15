@@ -2,15 +2,17 @@
 from __future__ import annotations
 
 import io
+import os
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from typing import Literal
 
 from Src.Model.pdf_split import PageRange, get_pdf_page_count, validate_ranges
 
-CompressLevel = Literal["light", "medium", "strong"]
+CompressLevel = Literal["light", "medium", "strong", "super_strong"]
 WatermarkPosition = Literal["center", "diagonal", "bottom_right"]
 
 
@@ -49,8 +51,11 @@ def save_writer(writer, out_path: Path) -> Path:
     return out_path
 
 
-def format_file_size(path: Path) -> str:
-    size = path.stat().st_size if path.is_file() else 0
+def format_file_size(path: Path | int) -> str:
+    if isinstance(path, int):
+        size = max(path, 0)
+    else:
+        size = path.stat().st_size if path.is_file() else 0
     units = ["B", "KB", "MB", "GB"]
     n = float(max(size, 0))
     for u in units:
@@ -236,19 +241,117 @@ def extract_images_from_pdf(
     return saved
 
 
+def _ghostscript_roots() -> list[Path]:
+    roots: list[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        roots.append(Path(meipass) / "vendor" / "Ghostscript")
+    roots.append(Path(__file__).resolve().parents[2] / "vendor" / "Ghostscript")
+    return roots
+
+
+def _ghostscript_env(gs_exe: Path) -> dict[str, str]:
+    env = os.environ.copy()
+    gs_root = gs_exe.parent.parent if gs_exe.parent.name.casefold() == "bin" else gs_exe.parent
+    dll = gs_root / "bin" / "gsdll64.dll"
+    if not dll.is_file():
+        dll = gs_root / "bin" / "gsdll32.dll"
+    if dll.is_file():
+        env["GS_DLL"] = str(dll)
+    lib_paths = [
+        gs_root / "bin",
+        gs_root / "lib",
+        gs_root / "Resource",
+    ]
+    env["GS_LIB"] = ";".join(str(p) for p in lib_paths if p.is_dir())
+    return env
+
+
 def _find_ghostscript() -> str | None:
+    for root in _ghostscript_roots():
+        for name in ("gswin64c.exe", "gswin32c.exe"):
+            candidate = root / "bin" / name
+            if candidate.is_file():
+                return str(candidate)
+
     for name in ("gswin64c", "gswin32c", "gs"):
         found = shutil.which(name)
         if found:
             return found
+
+    for root in (
+        os.environ.get("ProgramFiles"),
+        os.environ.get("ProgramFiles(x86)"),
+    ):
+        if not root:
+            continue
+        gs_base = Path(root) / "gs"
+        if not gs_base.is_dir():
+            continue
+        for version_dir in sorted(gs_base.iterdir(), reverse=True):
+            for name in ("gswin64c.exe", "gswin32c.exe"):
+                candidate = version_dir / "bin" / name
+                if candidate.is_file():
+                    return str(candidate)
     return None
 
 
-_GS_SETTINGS: dict[CompressLevel, str] = {
+def reveal_output_in_explorer(path: Path) -> None:
+    """Abre el Explorador de Windows y selecciona el archivo generado."""
+    try:
+        p = os.path.abspath(str(path))
+        if os.path.isfile(p):
+            subprocess.Popen(["explorer", "/select,", p])
+        elif os.path.isdir(p):
+            subprocess.Popen(["explorer", p])
+    except Exception:
+        pass
+
+
+def ghostscript_available() -> bool:
+    return _find_ghostscript() is not None
+
+
+_GS_PDFSETTINGS: dict[str, str] = {
     "light": "/printer",
     "medium": "/ebook",
     "strong": "/screen",
 }
+
+_GS_LEVELS_NEEDING_GS = frozenset({"medium", "strong", "super_strong"})
+
+
+def _compress_timeout_seconds(input_path: Path, level: CompressLevel) -> int:
+    mb = max(1, input_path.stat().st_size // (1024 * 1024))
+    base = 300 if level in ("light", "medium") else 600
+    if level == "super_strong":
+        base = 900
+    return min(7200, max(base, mb * 3))
+
+
+def _ghostscript_compress_args(level: CompressLevel) -> list[str]:
+    if level == "super_strong":
+        return [
+            "-dPDFSETTINGS=/screen",
+            "-dDownsampleColorImages=true",
+            "-dDownsampleGrayImages=true",
+            "-dDownsampleMonoImages=true",
+            "-dColorImageDownsampleType=/Bicubic",
+            "-dGrayImageDownsampleType=/Bicubic",
+            "-dMonoImageDownsampleType=/Subsample",
+            "-dColorImageResolution=50",
+            "-dGrayImageResolution=50",
+            "-dMonoImageResolution=120",
+            "-dEncodeColorImages=true",
+            "-dEncodeGrayImages=true",
+            "-dAutoFilterColorImages=false",
+            "-dAutoFilterGrayImages=false",
+            "-dColorImageFilter=/DCTEncode",
+            "-dGrayImageFilter=/DCTEncode",
+            "-dCompressFonts=true",
+            "-dSubsetFonts=true",
+        ]
+    return [f"-dPDFSETTINGS={_GS_PDFSETTINGS[level]}"]
 
 
 def _compress_with_ghostscript(
@@ -262,15 +365,25 @@ def _compress_with_ghostscript(
         gs,
         "-sDEVICE=pdfwrite",
         "-dCompatibilityLevel=1.4",
-        f"-dPDFSETTINGS={_GS_SETTINGS[level]}",
+        *_ghostscript_compress_args(level),
         "-dNOPAUSE",
         "-dQUIET",
         "-dBATCH",
         f"-sOutputFile={output_path}",
         str(input_path),
     ]
+    gs_path = Path(gs)
+    env = _ghostscript_env(gs_path) if gs_path.is_file() else None
+    timeout = _compress_timeout_seconds(input_path, level)
     try:
-        subprocess.run(cmd, check=True, capture_output=True, timeout=300)
+        subprocess.run(
+            cmd,
+            check=True,
+            capture_output=True,
+            timeout=timeout,
+            env=env,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):
         return None
     if not output_path.is_file():
@@ -312,10 +425,10 @@ def compress_pdf(
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     gs = _find_ghostscript()
-    if level in ("medium", "strong") and not gs:
+    if level in _GS_LEVELS_NEEDING_GS and not gs:
         raise PdfToolsError(
             "Ghostscript no está instalado. Descárgalo de https://ghostscript.com "
-            "y reinicia la app para comprimir PDFs escaneados (nivel Medio o Fuerte)."
+            "y reinicia la app para comprimir PDFs escaneados (nivel Medio o superior)."
         )
 
     best_after = before
@@ -517,3 +630,52 @@ def merge_page_subsets(
     if len(writer.pages) == 0:
         raise PdfToolsError("No hay páginas para unir.")
     return save_writer(writer, output_path)
+
+
+def is_tesseract_available() -> bool:
+    return shutil.which("tesseract") is not None
+
+
+def ocr_pdf(
+    input_path: Path,
+    output_path: Path,
+    *,
+    language: str = "spa",
+    fast: bool = False,
+) -> Path:
+    """Run OCR on a scanned PDF (requires Tesseract on PATH)."""
+    if not is_tesseract_available():
+        raise PdfToolsError(
+            "Tesseract OCR no está instalado. Instálalo con: "
+            "winget install UB-Mannheim.TesseractOCR "
+            "y reinicia la aplicación."
+        )
+    try:
+        import ocrmypdf
+    except ImportError as exc:
+        raise PdfToolsError(
+            "Falta ocrmypdf. Instala dependencias: pip install ocrmypdf"
+        ) from exc
+
+    input_path = input_path.resolve()
+    output_path = output_path.resolve()
+    if not input_path.is_file():
+        raise PdfToolsError(f"No se encontró el PDF: {input_path}")
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    kwargs: dict = {
+        "language": language or "spa",
+        "use_threads": True,
+        "progress_bar": False,
+    }
+    if fast:
+        kwargs["optimize"] = 0
+
+    try:
+        ocrmypdf.ocr(str(input_path), str(output_path), **kwargs)
+    except Exception as exc:
+        raise PdfToolsError(f"Error en OCR: {exc}") from exc
+
+    if not output_path.is_file():
+        raise PdfToolsError("OCR terminó pero no se generó el archivo de salida.")
+    return output_path

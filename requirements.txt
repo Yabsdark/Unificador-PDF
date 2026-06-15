@@ -10,3 +10,5 @@ cryptography
 pdfplumber>=0.11.0
 openpyxl>=3.1.0
 Pillow>=10.0.0
+pdf2docx>=0.5.6
+ocrmypdf>=16.0.0

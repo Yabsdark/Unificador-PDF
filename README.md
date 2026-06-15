@@ -4,7 +4,34 @@ Aplicacion de escritorio en Python/Flet para:
 
 - unir PDFs
 - convertir y unir archivos `PDF`, `Word`, `Excel` y `XML`
-- trabajar en modo manual y con flujos de anexos
+- trabajar en modo **Manual**, **Ingresos** (carpetas por cliente) y **Anexos** (Excel + PDFs)
+
+## Conversiones y herramientas PDF
+
+| Operación | Cómo | Requisitos |
+|-----------|------|------------|
+| Word / Excel / XML → PDF (al unir) | Modo Manual | Microsoft Word/Excel en Windows |
+| PDF → Excel | Botón en barra superior | Excel o pdfplumber |
+| PDF → Word | Botón en barra superior | Word COM o `pdf2docx` |
+| OCR (PDF escaneado) | Menú herramientas en fila PDF | [Tesseract OCR](https://github.com/UB-Mannheim/tesseract/wiki) en PATH |
+| Dividir, comprimir, rotar, marcas de agua, etc. | Menú herramientas PDF | Ver [ROADMAP](ROADMAP_IMPLEMENTACION_IA.md) |
+
+Para OCR en Windows: `winget install UB-Mannheim.TesseractOCR` y reiniciar la app.
+
+## Publicar actualizaciones
+
+La app comprueba un manifiesto JSON al iniciar si defines `UPDATE_MANIFEST_URL` en `Src/config/app_version.py`.
+
+1. Copia [version.json.example](version.json.example) como `version.json` en tu release de GitHub.
+2. Ajusta `version`, `download_url` y `notes`.
+3. Sube el JSON como asset del release (o en una URL raw estable).
+4. Pon la URL en `UPDATE_MANIFEST_URL`, por ejemplo:
+
+```text
+https://github.com/TU_USUARIO/Unificador-PDF/releases/download/v2026.3/version.json
+```
+
+5. Recompila el instalador para que los clientes reciban el aviso.
 
 ## Como correr la app
 
@@ -36,7 +63,7 @@ Guia de compilacion, desinstalacion, SmartScreen y firma de codigo: [INSTALADOR_
 
 ## Desarrollo futuro
 
-Guia paso a paso para implementar herramientas PDF pendientes (comprimir, OCR, marcas de agua, tema oscuro, EULA, actualizaciones, etc.), escrita como instrucciones para IA:
+Guia paso a paso para herramientas PDF y mejoras de UX. Muchas ya están implementadas; el documento sigue siendo la referencia para IA:
 
 [ROADMAP_IMPLEMENTACION_IA.md](ROADMAP_IMPLEMENTACION_IA.md)
 

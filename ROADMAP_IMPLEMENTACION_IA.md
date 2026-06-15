@@ -71,11 +71,15 @@ flowchart TB
 | Unir PDF, Word, Excel, XML (modo manual) | `Src/Model/manual_merge.py`, `ManualTab` |
 | Dividir PDF (4 modos + rangos) | `Src/Model/pdf_split.py` |
 | PDF → Excel | `Src/Model/pdf_to_excel.py` |
+| PDF → Word | `Src/Model/pdf_to_word.py` (Word COM + fallback pdf2docx) |
+| OCR (PDF escaneado) | `Src/Model/pdf_tools.py` (`ocrmypdf` + Tesseract externo) |
 | Previsualización hover (PDF) | `ManualTab._on_preview_hover` |
 | Impresión tras unir | `Src/Model/pdf_print.py` |
 | Licencias offline firmadas | `Src/Model/license_guard.py` |
 | Instalador + desinstalador Inno | `installer_windows.iss` |
-| Modos Ingresos / Anexos (código listo, **no en UI Flet**) | `IngresosTab`, `AnexosTab` en `app_flet.py` |
+| Modos Ingresos / Anexos | `IngresosTab`, `AnexosTab`, pestañas en `UnificadorApp` |
+| Pantalla de bienvenida + reabrir desde Ayuda | `welcome_screen.py`, menú appbar |
+| Manifiesto de actualizaciones (plantilla) | `version.json.example`, `UPDATE_MANIFEST_URL` en `app_version.py` |
 
 ### 1.2 Pendiente (este roadmap)
 
@@ -87,16 +91,15 @@ flowchart TB
 - Marcas de agua (texto o imagen)
 - Extraer imágenes
 - Extraer texto
-- OCR (PDF escaneado → texto buscable)
 - Proteger PDF con contraseña
 
 **Experiencia y confianza (6):**
 
 - Tema oscuro y tamaño de fuente
 - Barra de progreso por archivo en merges largos
-- Pantalla de bienvenida + guía de licencia
+- Pantalla de bienvenida + guía de licencia *(reabrir: Ayuda → Ver bienvenida)*
 - EULA en instalador
-- Aviso de actualización (JSON en GitHub)
+- Aviso de actualización *(configurar URL en `UPDATE_MANIFEST_URL`; ver `version.json.example`)*
 - Logs exportables para soporte
 
 ### 1.3 Dependencias actuales (`requirements.txt`)
@@ -105,7 +108,15 @@ flowchart TB
 - `pypdfium2` — preview de páginas
 - `pdfplumber` — extracción de texto/tablas
 - `cryptography` — firma de licencias y cifrado PDF
-- `openpyxl`, `flet`, `pywin32`, etc.
+- `openpyxl`, `flet`, `pywin32`, `pdf2docx`, `ocrmypdf`, etc.
+
+### B.7 — PDF → Word *(implementado)*
+
+| Paso | Detalle |
+|------|---------|
+| Modelo | `Src/Model/pdf_to_word.py`: Word COM (`SaveAs2`, formato 12) → fallback `pdf2docx` |
+| UI | Botón **PDF → Word** en `ManualTab`, batch como PDF→Excel |
+| Deps | `pdf2docx>=0.5.6` en `requirements.txt`; `collect_submodules('pdf2docx')` en spec |
 
 ---
 

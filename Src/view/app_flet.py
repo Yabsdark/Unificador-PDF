@@ -156,6 +156,17 @@ def _unique_xlsx_path(out_dir: str, base: str) -> str:
             return c
         i += 1
 
+def _unique_docx_path(out_dir: str, base: str) -> str:
+    c = os.path.join(out_dir, f"{base}.docx")
+    if not os.path.exists(c):
+        return c
+    i = 1
+    while True:
+        c = os.path.join(out_dir, f"{base} ({i}).docx")
+        if not os.path.exists(c):
+            return c
+        i += 1
+
 def _safe_filename(s: str) -> str:
     bad = '<>:"/\\|?*'
     out = "".join("_" if (ord(c) < 32 or c in bad) else c for c in (s or "").strip())
@@ -711,7 +722,7 @@ class AnexosTab:
             visible=True,
         )
         for s in self._suffixes:
-            self._add_suffix_row(initial=s)
+            self._add_suffix_row(initial=s, notify=False)
 
         # Output
         self._out_dir_field = ft.TextField(
@@ -777,7 +788,7 @@ class AnexosTab:
         self._notify_changed()
         self.page.update()
 
-    def _add_suffix_row(self, _=None, initial: str = ""):
+    def _add_suffix_row(self, _=None, initial: str = "", *, notify: bool = True):
         tf = ft.TextField(value=initial, width=140, hint_text="ej. _CONC",
                           border_color=CARD_BORDER)
         row_ref: list[ft.Control] = []
@@ -794,8 +805,9 @@ class AnexosTab:
         ], spacing=4)
         row_ref.append(row)
         self._suffix_col.controls.append(row)
-        self._notify_changed()
-        self.page.update()
+        if notify:
+            self._notify_changed()
+            self.page.update()
 
     def _on_radio_change(self, e: ft.ControlEvent):
         same = e.control.value == "same"
@@ -865,12 +877,14 @@ KIND_COLORS = {
 class ManualTab:
     def __init__(self, page: ft.Page, picker: Picker, log_fn: Callable,
                  on_change: Callable[[], None] | None = None,
-                 on_pdf_to_excel: Callable[[], None] | None = None):
+                 on_pdf_to_excel: Callable[[], None] | None = None,
+                 on_pdf_to_word: Callable[[], None] | None = None):
         self.page = page
         self.picker = picker
         self.log = log_fn
         self.on_change = on_change
         self.on_pdf_to_excel = on_pdf_to_excel
+        self.on_pdf_to_word = on_pdf_to_word
         self.items: list[dict] = []   # {path, kind, group, order, sheets, controls}
         self._group_counter = 1
         self._next_item_id = 1
@@ -1017,6 +1031,12 @@ class ManualTab:
                     icon=ft.Icons.TABLE_VIEW,
                     color=SUCCESS,
                 ),
+                _outline_btn(
+                    "PDF → Word",
+                    self._on_pdf_to_word_click,
+                    icon=ft.Icons.ARTICLE_OUTLINED,
+                    color=PRIMARY,
+                ),
                 ft.Container(expand=True),
                 _outline_btn("Limpiar", self._on_clear,
                              icon=ft.Icons.DELETE_SWEEP, color=DANGER),
@@ -1028,7 +1048,7 @@ class ManualTab:
 
         # ── Column headers ───────────────────────────────────────────────
         self._hdr_grp = ft.Text("Grupo", width=120, size=scaled(FS_SMALL), color=TEXT_SUB, weight=ft.FontWeight.W_600)
-        self._hdr_ord = ft.Text("#", width=46, size=scaled(FS_SMALL), color=TEXT_SUB, weight=ft.FontWeight.W_600)
+        self._hdr_ord = ft.Text("#", width=scaled(56), size=scaled(FS_SMALL), color=TEXT_SUB, weight=ft.FontWeight.W_600)
         self._hdr_typ = ft.Text("Tipo", width=60, size=scaled(FS_SMALL), color=TEXT_SUB, weight=ft.FontWeight.W_600)
         self._hdr_file = ft.Text("Archivo", expand=True, size=scaled(FS_SMALL), color=TEXT_SUB, weight=ft.FontWeight.W_600)
         self._hdr_sheet = ft.Text("Hoja(s)", width=195, size=scaled(FS_SMALL), color=TEXT_SUB, weight=ft.FontWeight.W_600)
@@ -1193,9 +1213,11 @@ class ManualTab:
 
         # ── Order: editable number field ─────────────────────────────────
         ord_field = ft.TextField(
-            value=str(order), dense=True, width=40,
+            value=str(order), dense=True, width=scaled(56),
             keyboard_type=ft.KeyboardType.NUMBER,
+            text_size=14,
             text_align=ft.TextAlign.CENTER,
+            content_padding=ft.Padding.symmetric(horizontal=0, vertical=8),
             border_color=CARD_BORDER,
             tooltip="Escribe la posición dentro del grupo",
             on_submit=lambda e, k=item_key: self._on_order_enter(k, e.control.value),
@@ -1339,8 +1361,8 @@ class ManualTab:
                     on_click=lambda _, k=item_key: self._pdf_tools.show_protect_dialog(k),
                 ),
                 ft.PopupMenuItem(
-                    content="OCR (próximamente)",
-                    on_click=lambda _, k=item_key: self._pdf_tools.show_ocr_stub(k),
+                    content="OCR",
+                    on_click=lambda _, k=item_key: self._pdf_tools.show_ocr_dialog(k),
                 ),
             ],
         )
@@ -1469,6 +1491,12 @@ class ManualTab:
             self.on_pdf_to_excel()
         else:
             _snack(self.page, "Conversión PDF → Excel no disponible.", color=WARNING)
+
+    def _on_pdf_to_word_click(self, _):
+        if self.on_pdf_to_word:
+            self.on_pdf_to_word()
+        else:
+            _snack(self.page, "Conversión PDF → Word no disponible.", color=WARNING)
 
     def _sort_kind_first(self, kind_first: str):
         groups: dict[int, list[dict]] = {}
@@ -2504,6 +2532,9 @@ class UnificadorApp:
         self._polling_active = True
         self._poll_timer: threading.Timer | None = None
         self._pending_pdf_excel_paths: list[str] = []
+        self._pending_pdf_word_paths: list[str] = []
+        self._active_mode = "Manual"
+        self._init_status_controls()
         self._setup_page()
         self._build_ui()
         self.page.on_disconnect = self._on_page_disconnect
@@ -2528,13 +2559,44 @@ class UnificadorApp:
         p.window.min_height = 600
         p.fonts = {"monospace": "Consolas"}
 
+    def _init_status_controls(self) -> None:
+        """Widgets de barra superior; deben existir antes de construir pestañas."""
+        self._progress = ft.ProgressBar(
+            value=0, color=PRIMARY, bgcolor="#E3F2FD",
+            height=3, border_radius=0, visible=False,
+        )
+        self._progress_ring = ft.ProgressRing(
+            width=18, height=18, stroke_width=2,
+            color=PRIMARY, visible=False,
+        )
+        self._status_text = ft.Text("Listo.", size=FS_SMALL, color=TEXT_SUB)
+        self._start_btn = ft.Button(
+            content="Guardar y unir",
+            icon=ft.Icons.MERGE_TYPE,
+            bgcolor=SUCCESS, color="#FFFFFF",
+            style=ft.ButtonStyle(
+                animation_duration=200,
+                shape=ft.RoundedRectangleBorder(radius=8),
+            ),
+            on_click=self._on_start,
+        )
+
     # --- build ---------------------------------------------------------------
 
     def _build_ui(self):
-        self.picker    = Picker(self.page)
+        self.picker = Picker(self.page)
+        self._init_status_controls()
+
         self._manual   = ManualTab(
             self.page, self.picker, self._qlog, self._sync_ui_state,
             on_pdf_to_excel=self._on_pdf_to_excel,
+            on_pdf_to_word=self._on_pdf_to_word,
+        )
+        self._ingresos = IngresosTab(
+            self.page, self.picker, self._qlog, self._sync_ui_state,
+        )
+        self._anexos = AnexosTab(
+            self.page, self.picker, self._qlog, self._sync_ui_state,
         )
         self._log_panel = LogPanel(self.page, picker=self.picker, license_status=self.license_status)
         self._license_text = ft.Text(
@@ -2546,16 +2608,6 @@ class UnificadorApp:
             no_wrap=False,
         )
 
-        # ── Progress & status ─────────────────────────────────────────────
-        self._progress = ft.ProgressBar(
-            value=0, color=PRIMARY, bgcolor="#E3F2FD",
-            height=3, border_radius=0, visible=False,
-        )
-        self._progress_ring = ft.ProgressRing(
-            width=18, height=18, stroke_width=2,
-            color=PRIMARY, visible=False,
-        )
-        self._status_text = ft.Text("Listo.", size=FS_SMALL, color=TEXT_SUB)
         self._print_after_merge = ft.Checkbox(
             label="Imprimir PDFs unidos al terminar",
             value=False,
@@ -2579,17 +2631,7 @@ class UnificadorApp:
             on_click=self._on_refresh_printers,
         )
 
-        # ── CTA button ───────────────────────────────────────────────────
-        self._start_btn = ft.Button(
-            content="Guardar y unir",
-            icon=ft.Icons.MERGE_TYPE,
-            bgcolor=SUCCESS, color="#FFFFFF",
-            style=ft.ButtonStyle(
-                animation_duration=200,
-                shape=ft.RoundedRectangleBorder(radius=8),
-            ),
-            on_click=self._on_start,
-        )
+        # ── CTA button (created early with status; see top of _build_ui) ───
 
         # ── Top app bar ──────────────────────────────────────────────────
         self._theme_btn = ft.IconButton(
@@ -2598,6 +2640,17 @@ class UnificadorApp:
             tooltip="Tema claro/oscuro",
             icon_size=20,
             on_click=self._toggle_theme,
+        )
+        self._help_btn = ft.PopupMenuButton(
+            icon=ft.Icons.HELP_OUTLINE,
+            icon_color="rgba(255,255,255,0.85)",
+            tooltip="Ayuda",
+            items=[
+                ft.PopupMenuItem(
+                    content="Ver bienvenida",
+                    on_click=lambda _: self._show_welcome_again(),
+                ),
+            ],
         )
         appbar = ft.Container(
             content=ft.Row([
@@ -2614,6 +2667,7 @@ class UnificadorApp:
                     tooltip="Clic para texto normal (100%)",
                     on_click=lambda _: self._set_font_scale(1.0),
                 ),
+                self._help_btn,
                 self._theme_btn,
                 ft.IconButton(ft.Icons.TEXT_INCREASE, icon_color="rgba(255,255,255,0.7)",
                               tooltip="Texto grande", icon_size=18,
@@ -2662,16 +2716,42 @@ class UnificadorApp:
         self._appbar = appbar
         self._title_text = appbar.content.controls[1]
 
+        self._mode_tabs = ft.Tabs(
+            length=3,
+            selected_index=0,
+            animation_duration=200,
+            on_change=self._on_mode_tab_change,
+            expand=True,
+            content=ft.Column(
+                expand=True,
+                spacing=0,
+                controls=[
+                    ft.TabBar(
+                        tabs=[
+                            ft.Tab(label="Manual"),
+                            ft.Tab(label="Ingresos"),
+                            ft.Tab(label="Anexos"),
+                        ],
+                    ),
+                    ft.TabBarView(
+                        expand=True,
+                        controls=[
+                            ft.Container(content=self._manual.view, expand=True),
+                            ft.Container(content=self._ingresos.view, expand=True),
+                            ft.Container(content=self._anexos.view, expand=True),
+                        ],
+                    ),
+                ],
+            ),
+        )
+
         # ── Main layout: appbar + list (expand) + thin log strip ─────────
         self.page.add(
             ft.Column([
                 appbar,
                 self._progress,
                 self._print_bar,
-                ft.Container(
-                    content=self._manual.view,
-                    expand=True,
-                ),
+                self._mode_tabs,
                 self._log_panel.view,
             ], spacing=0, expand=True)
         )
@@ -2879,6 +2959,43 @@ class UnificadorApp:
         mode_label = "oscuro" if self._settings.theme_mode == "dark" else "claro"
         _snack(self.page, f"Tema {mode_label} activado.")
 
+    def _on_mode_tab_change(self, e: ft.ControlEvent) -> None:
+        try:
+            idx = int(e.data) if e.data is not None else 0
+        except (TypeError, ValueError):
+            idx = getattr(e.control, "selected_index", 0) or 0
+        modes = ("Manual", "Ingresos", "Anexos")
+        self._active_mode = modes[idx] if 0 <= idx < len(modes) else "Manual"
+        if hasattr(self, "_print_bar"):
+            self._print_bar.visible = self._active_mode == "Manual"
+        self._update_start_button_label()
+        self._sync_ui_state()
+
+    def _update_start_button_label(self) -> None:
+        if not hasattr(self, "_start_btn"):
+            return
+        labels = {
+            "Manual": "Guardar y unir",
+            "Ingresos": "Procesar carpetas",
+            "Anexos": "Generar anexos",
+        }
+        self._start_btn.content = labels.get(self._active_mode, "Guardar y unir")
+
+    def _show_welcome_again(self) -> None:
+        def _return_to_app() -> None:
+            try:
+                self.page.controls.clear()
+                self.page.overlay.clear()
+            except Exception:
+                pass
+            self._setup_page()
+            self._build_ui()
+            self._load_printers()
+            self._sync_ui_state()
+            self._log_panel.append("Pantalla de bienvenida cerrada.")
+
+        WelcomeScreen(self.page, self._settings, _return_to_app).show()
+
     def _set_font_scale(self, scale: float):
         self._settings.font_scale = scale
         save_settings(self._settings)
@@ -2946,15 +3063,28 @@ class UnificadorApp:
             pass
 
     def _sync_ui_state(self):
-        # update status text with file count
-        n = len(self._manual.items)
-        g = len({it["group"] for it in self._manual.items})
-        if n == 0:
-            self._status_text.value = "Sin archivos"
-            self._status_text.color = TEXT_SUB
-        else:
-            self._status_text.value = f"{n} archivo{'s' if n != 1 else ''}  ·  {g} grupo{'s' if g != 1 else ''}"
-            self._status_text.color = "#FFFFFF"
+        if not hasattr(self, "_status_text"):
+            return
+        mode = self._active_mode
+        if mode == "Manual":
+            n = len(self._manual.items)
+            g = len({it["group"] for it in self._manual.items})
+            if n == 0:
+                self._status_text.value = "Sin archivos"
+                self._status_text.color = TEXT_SUB
+            else:
+                self._status_text.value = f"{n} archivo{'s' if n != 1 else ''}  ·  {g} grupo{'s' if g != 1 else ''}"
+                self._status_text.color = "#FFFFFF"
+        elif mode == "Ingresos":
+            n = len(self._ingresos.folder_list)
+            self._status_text.value = f"{n} carpeta{'s' if n != 1 else ''} en cola"
+            self._status_text.color = "#FFFFFF" if n else TEXT_SUB
+        elif mode == "Anexos":
+            folder = self._anexos.folder
+            self._status_text.value = (
+                f"Anexos: {os.path.basename(folder)}" if folder else "Sin carpeta de anexos"
+            )
+            self._status_text.color = "#FFFFFF" if folder else TEXT_SUB
         if hasattr(self.page, "controls") and self.page.controls:
             try:
                 self.page.update()
@@ -3095,6 +3225,140 @@ class UnificadorApp:
             except Exception:
                 pass
 
+    # --- PDF → Word ---------------------------------------------------------
+
+    def _on_pdf_to_word(self):
+        if self._running:
+            _snack(self.page, "Espera a que termine el proceso actual.", color=WARNING)
+            return
+        self.picker.pick_files(
+            self._after_pick_pdfs_for_word,
+            allowed_extensions=["pdf"],
+            allow_multiple=True,
+        )
+
+    def _after_pick_pdfs_for_word(self, e: ft.FilePickerResultEvent):
+        if not e.files:
+            return
+        paths = [f.path for f in e.files if f.path and f.path.lower().endswith(".pdf")]
+        if not paths:
+            _snack(self.page, "Selecciona al menos un archivo PDF.", color=WARNING)
+            return
+        self._pending_pdf_word_paths = paths
+        if len(paths) == 1:
+            stem = Path(paths[0]).stem
+            self.picker.save_file(
+                self._after_pick_word_output,
+                file_name=f"{stem}.docx",
+                allowed_extensions=["docx"],
+            )
+        else:
+            self.picker.pick_dir(self._after_pick_word_output_dir)
+
+    def _after_pick_word_output(self, e: ft.FilePickerResultEvent):
+        if not e.path or not self._pending_pdf_word_paths:
+            self._pending_pdf_word_paths = []
+            return
+        self._do_pdf_to_word([self._pending_pdf_word_paths[0]], e.path)
+        self._pending_pdf_word_paths = []
+
+    def _after_pick_word_output_dir(self, e: ft.FilePickerResultEvent):
+        if not e.path or not self._pending_pdf_word_paths:
+            self._pending_pdf_word_paths = []
+            return
+        out_dir = os.path.abspath(e.path)
+        outputs: list[tuple[str, str]] = []
+        for pdf in self._pending_pdf_word_paths:
+            stem = _safe_filename(Path(pdf).stem) or "exportado"
+            out = _unique_docx_path(out_dir, stem)
+            outputs.append((pdf, out))
+        self._pending_pdf_word_paths = []
+        self._do_pdf_to_word_batch(outputs)
+
+    def _do_pdf_to_word(self, pdf_paths: list[str], out_path: str):
+        self._do_pdf_to_word_batch([(p, out_path) for p in pdf_paths])
+
+    def _do_pdf_to_word_batch(self, jobs: list[tuple[str, str]]):
+        self._running = True
+        self._start_btn.disabled = True
+        self._progress.visible = True
+        self._progress.value = None
+        self._progress_ring.visible = True
+        n = len(jobs)
+        self._status_text.value = f"Convirtiendo PDF → Word ({n})…"
+        self._status_text.color = "#FFFFFF"
+        self.page.update()
+
+        t = threading.Thread(target=self._run_pdf_to_word, args=(jobs,), daemon=True)
+        t.start()
+
+    def _run_pdf_to_word(self, jobs: list[tuple[str, str]]):
+        from Src.Model.pdf_to_word import PdfToWordError, convert_pdf_to_word
+
+        ok = fail = 0
+        last_output: str | None = None
+
+        self._qlog(f"\n📝 Conversión PDF → Word ({len(jobs)} archivo(s))…")
+        total = len(jobs)
+
+        for idx, (pdf_path, out_path) in enumerate(jobs, start=1):
+            name = os.path.basename(pdf_path)
+            self._report_progress(idx, total, name)
+            try:
+                convert_pdf_to_word(
+                    Path(pdf_path),
+                    Path(out_path),
+                    log=self._qlog,
+                )
+                ok += 1
+                last_output = out_path
+            except PdfToWordError as exc:
+                fail += 1
+                self._qlog(f"  ❌ {name}: {exc}")
+            except Exception as exc:
+                fail += 1
+                self._qlog(f"  ❌ {name}: {exc}")
+
+        self._qlog(f"\nResumen conversión Word: {ok} OK, {fail} con errores.")
+
+        if last_output:
+            try:
+                p = os.path.abspath(last_output)
+                if os.path.isfile(p):
+                    subprocess.Popen(["explorer", "/select,", p])
+                else:
+                    subprocess.Popen(["explorer", os.path.dirname(p)])
+            except Exception:
+                pass
+
+        def _finish():
+            self._running = False
+            self._start_btn.disabled = False
+            self._progress.value = 1
+            self._progress_ring.visible = False
+            if fail == 0:
+                self._status_text.value = f"✅ {ok} Word generado(s)"
+                detail = os.path.basename(last_output) if last_output else f"{ok} archivo(s)"
+                _notify_task_done(self.page, "Conversión a Word completada", detail, success=True)
+            else:
+                self._status_text.value = f"⚠ {ok} OK · {fail} errores"
+                _notify_task_done(
+                    self.page,
+                    "Conversión a Word con errores",
+                    f"{ok} OK, {fail} error(es). Revisa el registro.",
+                    success=False,
+                )
+            self._status_text.color = "#FFFFFF"
+            self.page.update()
+
+        try:
+            self.page.run_thread(_finish)
+        except Exception:
+            try:
+                _finish()
+            except Exception:
+                pass
+
     # --- logging -------------------------------------------------------------
 
     def _qlog(self, msg: str):
@@ -3132,10 +3396,31 @@ class UnificadorApp:
     def _on_start(self, _):
         if self._running:
             return
-        if not self._manual.items:
-            _snack(self.page, "Agrega archivos para unir.", color=DANGER)
-            return
-        self.picker.save_file(self._after_choose_save, "unificado.pdf")
+        mode = self._active_mode
+        if mode == "Manual":
+            if not self._manual.items:
+                _snack(self.page, "Agrega archivos para unir.", color=DANGER)
+                return
+            self.picker.save_file(self._after_choose_save, "unificado.pdf")
+        elif mode == "Ingresos":
+            if not self._ingresos.folder_list:
+                _snack(self.page, "Agrega al menos una carpeta principal.", color=DANGER)
+                return
+            if not self._ingresos.use_same_dir and not (self._ingresos.output_dir or "").strip():
+                _snack(self.page, "Elige la carpeta de salida.", color=DANGER)
+                return
+            self._do_start_merge("Ingresos", None)
+        elif mode == "Anexos":
+            if not (self._anexos.folder or "").strip():
+                _snack(self.page, "Selecciona la carpeta con PDFs y Excel.", color=DANGER)
+                return
+            if not (self._anexos.sheet or "").strip():
+                _snack(self.page, "Indica el nombre de la hoja Excel.", color=DANGER)
+                return
+            if not self._anexos.use_same_dir and not (self._anexos.output_dir or "").strip():
+                _snack(self.page, "Elige la carpeta de salida.", color=DANGER)
+                return
+            self._do_start_merge("Anexos", None)
 
     def _after_choose_save(self, e: ft.FilePickerResultEvent):
         if not e.path:

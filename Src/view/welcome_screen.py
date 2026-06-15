@@ -67,7 +67,8 @@ class WelcomeScreen:
                     ft.Text(f"Versión {APP_VERSION}", size=scaled(FS_SMALL), color=p.text_sub),
                     ft.Container(height=8),
                     ft.Text(
-                        "Une PDF, Word, Excel y XML. Divide PDFs, convierte a Excel, "
+                        "Une PDF, Word, Excel y XML. Modos Ingresos y Anexos. "
+                        "Divide PDFs, convierte a Excel o Word, OCR en escaneados, "
                         "comprime, protege con contraseña, marcas de agua y más.",
                         size=scaled(FS_BODY),
                         color=p.text_sub,

@@ -20,8 +20,11 @@ from Src.Model.pdf_tools import (
     extract_text_from_pdf,
     format_file_size,
     get_page_count,
+    is_tesseract_available,
+    ocr_pdf,
     parse_page_ranges,
     protect_pdf,
+    reveal_output_in_explorer,
     rotate_pages,
 )
 from Src.view.ui_theme import (
@@ -72,11 +75,60 @@ class PdfToolsDialogs:
             return None
         return path
 
-    def show_ocr_stub(self, _item_key: str) -> None:
-        _snack(
-            self.page,
-            "OCR disponible en versión futura (requiere Tesseract + ocrmypdf).",
-            WARNING,
+    def show_ocr_dialog(self, item_key: str) -> None:
+        path = self._resolve_pdf(item_key)
+        if path is None:
+            return
+        lang_dd = ft.Dropdown(
+            label="Idioma OCR",
+            value="spa",
+            options=[
+                ft.DropdownOption(key="spa", text="Español (spa)"),
+                ft.DropdownOption(key="eng", text="Inglés (eng)"),
+                ft.DropdownOption(key="spa+eng", text="Español + inglés"),
+            ],
+            border_color=get_palette().card_border,
+        )
+        fast_cb = ft.Checkbox(label="Modo rápido (menor calidad)", value=False)
+        hint = ft.Text(
+            "Puede tardar varios minutos en PDFs grandes. Requiere Tesseract instalado.",
+            size=scaled(FS_SMALL),
+            color=WARNING,
+        )
+        if not is_tesseract_available():
+            hint.value = (
+                "Tesseract no detectado. Instala con: "
+                "winget install UB-Mannheim.TesseractOCR"
+            )
+
+        def _apply(_):
+            if not is_tesseract_available():
+                _snack(self.page, hint.value, DANGER)
+                return
+            out_default = ensure_output_path(path, "_ocr")
+
+            def _work():
+                try:
+                    out = ocr_pdf(
+                        path,
+                        out_default,
+                        language=lang_dd.value or "spa",
+                        fast=bool(fast_cb.value),
+                    )
+                    self.log(f"OCR completado: {out}")
+                    _task_done(self.page, "OCR completado", out.name)
+                    reveal_output_in_explorer(out)
+                except PdfToolsError as exc:
+                    self.log(f"Error OCR: {exc}")
+                    _snack(self.page, str(exc), DANGER)
+
+            self.page.pop_dialog()
+            self.run_thread(_work, "OCR PDF")
+
+        self._open_dialog(
+            f"OCR — {path.name}",
+            [hint, lang_dd, fast_cb],
+            _apply,
         )
 
     def show_protect_dialog(self, item_key: str) -> None:
@@ -194,8 +246,33 @@ class PdfToolsDialogs:
         path = self._resolve_pdf(item_key)
         if path is None:
             return
-        level_holder = ["medium"]
-        size_label = ft.Text(f"Tamaño actual: {format_file_size(path)}", size=scaled(FS_SMALL), color=get_palette().text_sub)
+        has_gs = ghostscript_available()
+        file_size = path.stat().st_size
+        is_huge = file_size >= 200 * 1024 * 1024
+        if has_gs and is_huge:
+            default_level = "super_strong"
+        elif has_gs:
+            default_level = "medium"
+        else:
+            default_level = "light"
+        level_holder = [default_level]
+        size_label = ft.Text(
+            f"Tamaño actual: {format_file_size(path)}",
+            size=scaled(FS_SMALL),
+            color=get_palette().text_sub,
+        )
+        gs_hint = ft.Text(
+            "Ghostscript no está disponible. Solo puedes usar compresión Ligera.",
+            size=scaled(FS_SMALL),
+            color=WARNING,
+            visible=not has_gs,
+        )
+        huge_hint = ft.Text(
+            "PDF muy grande: se recomienda Super fuerte. Puede tardar varios minutos.",
+            size=scaled(FS_SMALL),
+            color=WARNING,
+            visible=is_huge and has_gs,
+        )
 
         def _apply(_):
             out = ensure_output_path(path, "_comprimido")
@@ -205,14 +282,22 @@ class PdfToolsDialogs:
                 try:
                     result, before, after = compress_pdf(path, out, level)  # type: ignore[arg-type]
                     pct = int((1 - after / before) * 100) if before else 0
+                    saved = format_file_size(before - after) if after < before else "0 B"
+                    detail = (
+                        f"{format_file_size(path)} → {format_file_size(result)} "
+                        f"({pct}% menos, ahorro {saved})\n"
+                        f"Guardado en:\n{result}"
+                    )
                     self.log(
                         f"Comprimido: {result.name} — "
                         f"{format_file_size(path)} → {format_file_size(result)} ({pct}% menos)"
                     )
-                    _task_done(
+                    reveal_output_in_explorer(result)
+                    _snack(
                         self.page,
-                        "PDF comprimido correctamente",
-                        f"{pct}% menos peso — {result.name}",
+                        f"PDF comprimido correctamente\n{detail}",
+                        SUCCESS,
+                        duration=9000,
                     )
                 except PdfToolsError as exc:
                     self.log(f"Error comprimir: {exc}")
@@ -225,15 +310,18 @@ class PdfToolsDialogs:
             f"Comprimir PDF — {path.name}",
             [
                 size_label,
+                gs_hint,
+                huge_hint,
                 ft.Text(
-                    "Los escaneos solo se reducen con Ghostscript (nivel Medio/Fuerte). "
+                    "Los escaneos solo se reducen con Ghostscript (Medio o superior). "
+                    "Super fuerte baja más la calidad de imágenes (ideal para PDFs enormes). "
                     "Si el resultado no baja de tamaño, no se guarda un archivo más grande.",
                     size=scaled(FS_SMALL),
                     color=get_palette().text_sub,
                 ),
                 ft.RadioGroup(
-                    value="medium",
-                    on_change=lambda e: level_holder.__setitem__(0, e.control.value or "medium"),
+                    value=default_level,
+                    on_change=lambda e: level_holder.__setitem__(0, e.control.value or default_level),
                     content=ft.Column([
                         ft.Radio(
                             value="light",
@@ -242,10 +330,17 @@ class PdfToolsDialogs:
                         ft.Radio(
                             value="medium",
                             label="Media — Ghostscript /ebook (recomendado para escaneos)",
+                            disabled=not has_gs,
                         ),
                         ft.Radio(
                             value="strong",
-                            label="Fuerte — Ghostscript /screen (máxima compresión)",
+                            label="Fuerte — Ghostscript /screen (máxima compresión estándar)",
+                            disabled=not has_gs,
+                        ),
+                        ft.Radio(
+                            value="super_strong",
+                            label="Super fuerte — imágenes a 50 dpi (PDFs muy pesados, tarda más)",
+                            disabled=not has_gs,
                         ),
                     ]),
                 ),

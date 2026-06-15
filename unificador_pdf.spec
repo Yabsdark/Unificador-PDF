@@ -22,6 +22,15 @@ datas += collect_data_files('flet')
 datas += collect_data_files('cryptography')
 datas += [(os.path.abspath('./vendor/SumatraPDF/SumatraPDF.exe'), 'vendor/SumatraPDF')]
 
+_gs_vendor = os.path.abspath('./vendor/Ghostscript')
+if os.path.isdir(_gs_vendor):
+    for _root, _dirs, _files in os.walk(_gs_vendor):
+        for _fname in _files:
+            _src = os.path.join(_root, _fname)
+            _rel = os.path.relpath(_src, _gs_vendor)
+            _dst = os.path.join('vendor', 'Ghostscript', _rel).replace('\\', '/')
+            datas.append((_src, os.path.dirname(_dst)))
+
 binaries = []
 
 # Include full desktop runtime (flet_desktop/app with flet.exe and DLLs)
@@ -43,6 +52,7 @@ hiddenimports += [
     'Src.Model.manual_merge',
     'Src.Model.pdf_print',
     'Src.Model.pdf_to_excel',
+    'Src.Model.pdf_to_word',
     'Src.Model.pdf_split',
     'Src.Model.pdf_tools',
     'Src.Model.app_config',
@@ -55,6 +65,8 @@ hiddenimports += [
 hiddenimports += collect_submodules('pdfplumber')
 hiddenimports += collect_submodules('pdfminer')
 hiddenimports += collect_submodules('openpyxl')
+hiddenimports += collect_submodules('pdf2docx')
+hiddenimports += collect_submodules('ocrmypdf')
 
 
 a = Analysis(
